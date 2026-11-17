@@ -9,8 +9,10 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/component/ca"
@@ -47,6 +49,8 @@ type Tailscale struct {
 	backendInitErr  error
 
 	serverStarted bool
+
+	tailnetSuffix atomic.Value // string: tailnet MagicDNS 根域(如 "tail749aef.ts.net"), 由 netmap/status 提取
 
 	unregisterDNSResolver func()
 }
@@ -304,7 +308,8 @@ func (t *Tailscale) controlConnectivitySelfTest() {
 	log.Infoln("[Tailscale](%s) 控制面连通性自检成功(%s)", t.Name(), target)
 }
 
-func (t *Tailscale) watchBackendState() {	lc, err := t.server.LocalClient()
+func (t *Tailscale) watchBackendState() {
+	lc, err := t.server.LocalClient()
 	if err != nil {
 		t.setBackendInitialized(err)
 		return
@@ -324,6 +329,12 @@ func (t *Tailscale) watchBackendState() {	lc, err := t.server.LocalClient()
 			t.setBackendInitialized(err)
 			return
 		}
+		// ★ 收集 tailnet MagicDNS 根域(State==nil 的 notify 也可能携带 netmap, 须在 continue 之前处理)
+		if n.NetMap != nil {
+			if s := n.NetMap.MagicDNSSuffix(); s != "" {
+				t.storeTailnetSuffix(s)
+			}
+		}
 		if n.State == nil {
 			continue
 		}
@@ -340,8 +351,25 @@ func (t *Tailscale) watchBackendState() {	lc, err := t.server.LocalClient()
 			}
 		}
 		if exitNodeNeedsStatus && *n.State == ipn.Running {
-			if err := t.applyExitNodePrefs(t.ctx); err != nil {
-				log.Warnln("[Tailscale](%s) set exit node failed: %v", t.Name(), err)
+			// ★ 重试: exit-node 在 backend 刚 Running 的瞬间 control plane 可能只下发了
+			//   lite netmap(peers 为空), 校验必然失败; 原实现失败一次即 return 永不重试,
+			//   导致 exit-node 永久失效 → 公网全断(远程 tailnet peer 仍通)。
+			//   等待完整 netmap 到达后重试可恢复(mihomo issue #3226)。
+			var lastErr error
+			for attempt := 1; attempt <= 15; attempt++ {
+				if lastErr = t.applyExitNodePrefs(t.ctx); lastErr == nil {
+					log.Infoln("[Tailscale](%s) exit node applied (attempt %d)", t.Name(), attempt)
+					break
+				}
+				log.Debugln("[Tailscale](%s) set exit node retry %d/15: %v", t.Name(), attempt, lastErr)
+				select {
+				case <-t.ctx.Done():
+					return
+				case <-time.After(2 * time.Second):
+				}
+			}
+			if lastErr != nil {
+				log.Warnln("[Tailscale](%s) set exit node failed after retries: %v", t.Name(), lastErr)
 			}
 			return
 		}
@@ -364,6 +392,74 @@ func (t *Tailscale) waitBackendInitialized(ctx context.Context) error {
 	case <-t.ctx.Done():
 		return t.ctx.Err()
 	}
+}
+
+// storeTailnetSuffix 记录 tailnet MagicDNS 根域(如 "tail749aef.ts.net"), 供出站按域选 resolver。
+func (t *Tailscale) storeTailnetSuffix(suffix string) {
+	suffix = strings.Trim(strings.ToLower(suffix), ".")
+	if suffix == "" {
+		return
+	}
+	if old, ok := t.tailnetSuffix.Load().(string); ok && old == suffix {
+		return
+	}
+	t.tailnetSuffix.Store(suffix)
+	log.Infoln("[Tailscale](%s) tailnet MagicDNS 根域: %s", t.Name(), suffix)
+}
+
+// tailnetDomain 返回 tailnet MagicDNS 根域; netmap 通知未到达时从 Status 兜底提取一次。
+func (t *Tailscale) tailnetDomain() string {
+	if v, ok := t.tailnetSuffix.Load().(string); ok && v != "" {
+		return v
+	}
+	lc, err := t.server.LocalClient()
+	if err != nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(t.ctx, 3*time.Second)
+	defer cancel()
+	st, err := lc.Status(ctx)
+	if err != nil || st.Self == nil {
+		return ""
+	}
+	dnsName := strings.Trim(strings.ToLower(st.Self.DNSName), ".")
+	// Self DNSName 形如 "<hostname>.<tailnet-domain>": 切掉首段主机名
+	if i := strings.Index(dnsName, "."); i > 0 && i < len(dnsName)-1 {
+		suffix := dnsName[i+1:]
+		t.storeTailnetSuffix(suffix)
+		return suffix
+	}
+	return ""
+}
+
+// isTailnetHost 判断 host 是否 tailnet 的 MagicDNS 域名(如 fnos-nas.tail749aef.ts.net)。
+// 此类域名的记录只存在于 tailnet 内部(公网 DNS 一律 NXDOMAIN), 必须经 tsnet 进程内解析。
+func (t *Tailscale) isTailnetHost(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if host == "" {
+		return false
+	}
+	// ts.net 为 Tailscale 保留域, 兜底覆盖所有 MagicDNS 域(即使根域尚未提取到)
+	if strings.HasSuffix(host, ".ts.net") {
+		return true
+	}
+	if d := t.tailnetDomain(); d != "" {
+		return host == d || strings.HasSuffix(host, "."+d)
+	}
+	return false
+}
+
+// resolverFor 按目标域名选择出站解析器:
+//   - tailnet MagicDNS 域名 → tsnet 进程内解析(lc.QueryDNS → resolver.resolveLocal 的
+//     magicHosts 按 live netmap 本地应答, 不依赖 CorpDNS、不查公网), 绕开主 nameserver-policy
+//     对该域的 rcode://refused 拦截(A74D 使 ProxyServerHostResolver 继承主 policy,
+//     tailnet 域会被拒答导致 "couldn't find ip" 拨号失败);
+//   - 其余域名 → 维持 A86D 的 ProxyServerHostResolver(防 GFW 污染/防 tsnet 上游不可达)。
+func (t *Tailscale) resolverFor(host string) resolver.Resolver {
+	if t.isTailnetHost(host) {
+		return t.dnsResolver
+	}
+	return resolver.ProxyServerHostResolver
 }
 
 func (t *Tailscale) applyPrefs(ctx context.Context) error {
@@ -404,7 +500,14 @@ func (t *Tailscale) applyExitNodePrefs(ctx context.Context) error {
 		mp.ExitNodeAllowLANAccessSet = true
 	}
 	if err = mp.SetExitNodeIP(t.option.ExitNode, status); err != nil {
-		return err
+		// ★ 纯 IP 配置跳过依赖 peers 的校验: 完整 netmap 到达后控制面会自动下发
+		//   exit node 路由, 无需在 lite map 阶段就必须命中 peer(mihomo issue #3226)
+		if ip, perr := netip.ParseAddr(t.option.ExitNode); perr == nil {
+			mp.ExitNodeIP = ip
+			err = nil
+		} else {
+			return err
+		}
 	}
 	_, err = lc.EditPrefs(ctx, mp)
 	return err
@@ -412,6 +515,11 @@ func (t *Tailscale) applyExitNodePrefs(ctx context.Context) error {
 
 func buildTailscaleMaskedPrefs(option TailscaleOption) (*ipn.MaskedPrefs, error) {
 	var mp ipn.MaskedPrefs
+	// ★ 禁用 tsnet 的 DNS 接管(accept-dns=false): tailscale v1.102 起默认接管 DNS,
+	//   会用 tailnet 内部 DNS(100.x:53/DoH) 解析, 该地址从本进程不可达(上游已知回归 #3123/#2773),
+	//   导致域名解析全部超时。关闭后由 mihomo 自身 DNS 决议。
+	mp.CorpDNS = false
+	mp.CorpDNSSet = true
 	changed := false
 
 	if option.AcceptRoutes != nil {
@@ -455,7 +563,10 @@ func (t *Tailscale) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 	}
 	v4, v6 := t.server.TailscaleIPs()
 	options := t.DialOptions()
-	options = append(options, dialer.WithResolver(t.dnsResolver))
+	// ★ 按域选择出站解析器(见 resolverFor): tailnet MagicDNS 域名走 tsnet 进程内本地应答,
+	//   其余域名用 mihomo 的代理服务器 DNS(真实 IP/DoH 防污染/不走 fake-ip), 不用 tsnet resolver
+	//   (tsnet resolver 对公网域名会 forward 到 tailnet 内部控制面 DNS, 进程内不可达; 系统 DNS 会被 GFW 污染)
+	options = append(options, dialer.WithResolver(t.resolverFor(metadata.Host)))
 	options = append(options, dialer.WithNetDialer(dialer.NetDialerFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
 		dst, err := netip.ParseAddrPort(address) // the dialer will resolve the domain to ip
 		if err != nil {
@@ -472,7 +583,11 @@ func (t *Tailscale) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 		return tcpConn, nil
 	})))
 	var conn net.Conn
-	conn, err = dialer.NewDialer(options...).DialContext(ctx, "tcp", metadata.RemoteAddress())
+	dialAddress := metadata.RemoteAddress()
+	if metadata.DstIP.IsValid() && !resolver.IsFakeIP(metadata.DstIP) {
+		dialAddress = net.JoinHostPort(metadata.DstIP.Unmap().String(), strconv.Itoa(int(metadata.DstPort)))
+	}
+	conn, err = dialer.NewDialer(options...).DialContext(ctx, "tcp", dialAddress)
 	if err != nil {
 		return nil, err
 	}
@@ -505,8 +620,13 @@ func (t *Tailscale) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 }
 
 func (t *Tailscale) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
+	// ★ DstIP 已由规则匹配阶段解析为真实 IP 时无需二次解析(mihomo #3375)
+	if metadata.DstIP.IsValid() && !resolver.IsFakeIP(metadata.DstIP) {
+		return nil
+	}
 	if metadata.Host != "" {
-		ip, err := resolveIPWithResolver(ctx, metadata.Host, t.prefer, t.dnsResolver)
+		// ★ 同上: UDP 解析也按域选择 resolver(tailnet 域走 tsnet 内部, 其余走 ProxyServerHostResolver)
+		ip, err := resolveIPWithResolver(ctx, metadata.Host, t.prefer, t.resolverFor(metadata.Host))
 		if err != nil {
 			return fmt.Errorf("can't resolve ip: %w", err)
 		}
