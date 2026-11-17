@@ -216,6 +216,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 	}
 
 	start := time.Now()
+	start0 := start
 	instance, err := p.DialContext(ctx, &addr)
 	if err != nil {
 		return
@@ -235,8 +236,12 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		return
 	}
 
+	dialCount := 0
 	transport := &http.Transport{
 		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			dialCount++
+			// ★ 诊断: 记录 transport 拨号次数(判断连接池是否命中)
+			log.Warnln("[URLTestDiag] %s transport dial #%d", p.Name(), dialCount)
 			return instance, nil
 		},
 		// from http.DefaultTransport
@@ -265,6 +270,9 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 
 	_ = resp.Body.Close()
 
+	// ★ 诊断: 第一次响应的状态/协议/连接头
+	log.Warnln("[URLTestDiag] %s resp1: status=%d proto=%q conn=%q cl=%q ka=%q", p.Name(), resp.StatusCode, resp.Proto, resp.Header.Get("Connection"), resp.Header.Get("Content-Length"), resp.Header.Get("Keep-Alive"))
+
 	if unifiedDelay {
 		second := time.Now()
 		var ignoredErr error
@@ -274,7 +282,11 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			resp = secondResp
 			_ = resp.Body.Close()
 			start = second
+			// ★ 诊断: unified-delay 第二次成功时输出两次请求耗时分解
+			log.Warnln("[URLTestDiag] %s second ok: firstTotal=%dms secondMs=%dms dialCount=%d resp2status=%d proto=%q", p.Name(), second.Sub(start0).Milliseconds(), time.Since(second).Milliseconds(), dialCount, secondResp.StatusCode, secondResp.Proto)
 		} else {
+			// ★ 诊断: unified-delay 第二次请求失败时无条件输出错误(原版仅 http:// 打日志, https 静默回退第一次计时)
+			log.Warnln("[URLTestDiag] %s second request to %s failed after %dms: %v", p.Name(), url, time.Since(second).Milliseconds(), ignoredErr)
 			if strings.HasPrefix(url, "http://") {
 				log.Errorln("%s failed to get the second response from %s: %v", p.Name(), url, ignoredErr)
 				log.Warnln("It is recommended to use HTTPS for provider.health-check.url and group.url to ensure better reliability. Due to some proxy providers hijacking test addresses and not being compatible with repeated HEAD requests, using HTTP may result in failed tests.")
