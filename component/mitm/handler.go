@@ -43,6 +43,13 @@ type compiledRewrite struct {
 
 var mitmRegexCache sync.Map
 
+// mitmRejectGif 1x1 透明 GIF(43B): QX reject-img 变体的标准应答, App 显示占位空图而非裂图
+var mitmRejectGif = []byte{
+	0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+	0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b,
+}
+
 func cachedRegex(pattern string) *regexp.Regexp {
 	if value, ok := mitmRegexCache.Load(pattern); ok {
 		return value.(*regexp.Regexp)
@@ -53,6 +60,87 @@ func cachedRegex(pattern string) *regexp.Regexp {
 	}
 	mitmRegexCache.Store(pattern, re)
 	return re
+}
+
+// expandLocation: rewrite target / redirect Location 的 $n 展开。
+// Go ReplaceAllString/ExpandString 把 "$118.0$3"(Moli-X TikTok 4K 模块)的 "$118" 当组号
+// 118(不存在)→空串, "$1" 丢失。这里按"最长存在的组号"贪婪展开, 与 Surge/Loon/QX 客户端
+// 行为一致: "$118.0$3" → $1 + "18.0" + $3; 单组 "$1"/"$2" 行为不变。
+func expandLocation(re *regexp.Regexp, template, matchStr string) string {
+	if !strings.Contains(template, "$") {
+		return template
+	}
+	idx := re.FindStringSubmatchIndex(matchStr)
+	if idx == nil {
+		return template
+	}
+	names := re.SubexpNames()
+	numGroups := len(names) - 1
+	var b strings.Builder
+	for i := 0; i < len(template); i++ {
+		c := template[i]
+		if c != '$' {
+			b.WriteByte(c)
+			continue
+		}
+		if i+1 >= len(template) {
+			b.WriteByte(c)
+			continue
+		}
+		next := template[i+1]
+		if next == '$' {
+			b.WriteByte('$')
+			i++
+			continue
+		}
+		if next == '{' {
+			end := strings.IndexByte(template[i+1:], '}')
+			if end < 1 {
+				b.WriteByte(c)
+				continue
+			}
+			name := template[i+2 : i+1+end]
+			if v, err := strconv.Atoi(name); err == nil {
+				if v >= 0 && 2*v+1 < len(idx) && idx[2*v] >= 0 {
+					b.WriteString(matchStr[idx[2*v]:idx[2*v+1]])
+				}
+			} else {
+				for gi := 1; gi <= numGroups; gi++ {
+					if names[gi] == name && 2*gi+1 < len(idx) && idx[2*gi] >= 0 {
+						b.WriteString(matchStr[idx[2*gi]:idx[2*gi+1]])
+						break
+					}
+				}
+			}
+			i += end + 1
+			continue
+		}
+		if next < '0' || next > '9' {
+			b.WriteByte(c)
+			continue
+		}
+		numEnd := i + 1
+		for numEnd < len(template) && template[numEnd] >= '0' && template[numEnd] <= '9' {
+			numEnd++
+		}
+		matched := false
+		for l := numEnd; l > i+1; l-- {
+			v, err := strconv.Atoi(template[i+1 : l])
+			if err != nil || v < 0 || v > numGroups || 2*v+1 >= len(idx) {
+				continue
+			}
+			if idx[2*v] >= 0 {
+				b.WriteString(matchStr[idx[2*v]:idx[2*v+1]])
+			}
+			i = l - 1
+			matched = true
+			break
+		}
+		if !matched {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 var mitmJqCache sync.Map
@@ -732,7 +820,7 @@ func (h *Handler) applyRequestRewrites(req *http.Request) *localResponse {
 			full := req.URL.String()
 			re := cachedRegex(rewrite.pattern)
 			if re != nil && re.MatchString(full) {
-				replaced := re.ReplaceAllString(full, rewrite.target)
+				replaced := expandLocation(re, rewrite.target, full)
 				parsed, err := url.Parse(replaced)
 				// ★ 只接受绝对 http/https URL: 只替换成相对路径或非法串会让 req.URL.Scheme 变空,
 				//   随后 RoundTrip 报 `unsupported protocol scheme ""`, 请求直接失败。
@@ -770,9 +858,23 @@ func (h *Handler) applyRequestRewrites(req *http.Request) *localResponse {
 				if status >= 300 {
 					body = []byte("Blocked by module")
 				}
-				// Loon reject_dict(N): 返回 JSON 空对象 {} 并带 application/json, 小程序按 JSON 解析才不报错
-				if strings.Contains(strings.ToLower(rewrite.flag), "dict") {
-					return &localResponse{status: status, body: []byte("{}"), headers: map[string]string{"Content-Type": "application/json; charset=utf-8"}}
+				// ★ QX/Loon reject 变体(200 系空载体, fmz200 rewrite.snippet 等模块大量使用):
+				//   reject-dict → {} ; reject-array → [] ; reject-img → 1px gif ; Loon reject_dict(N) 同此。
+				//   官方语义均为 200 系应答让 App 视为"空数据"而非报错;
+				//   未显式指定状态码(target 为空)时默认 200, 显式指定(如 reject_dict(404))保持不变。
+				flagLower := strings.ToLower(rewrite.flag)
+				if strings.Contains(flagLower, "dict") || strings.Contains(flagLower, "array") || strings.Contains(flagLower, "img") {
+					if status == http.StatusForbidden && strings.TrimSpace(rewrite.target) == "" {
+						status = http.StatusOK
+					}
+					switch {
+					case strings.Contains(flagLower, "dict"):
+						return &localResponse{status: status, body: []byte("{}"), headers: map[string]string{"Content-Type": "application/json; charset=utf-8"}}
+					case strings.Contains(flagLower, "array"):
+						return &localResponse{status: status, body: []byte("[]"), headers: map[string]string{"Content-Type": "application/json; charset=utf-8"}}
+					default:
+						return &localResponse{status: status, body: mitmRejectGif, headers: map[string]string{"Content-Type": "image/gif"}}
+					}
 				}
 				return &localResponse{status: status, body: body}
 			}
@@ -793,9 +895,7 @@ func (h *Handler) applyRequestRewrites(req *http.Request) *localResponse {
 				}
 				location := rewrite.target
 				if strings.Contains(location, "$") {
-					if idx := re.FindStringSubmatchIndex(matchStr); idx != nil {
-						location = string(re.ExpandString(nil, location, matchStr, idx))
-					}
+					location = expandLocation(re, location, matchStr)
 				}
 				// 捕获到整个 URL 被百分号编码的情况(如 pfurl=https%3A%2F%2F...), 解码后再跳转, 否则 WebView 当相对路径
 				lowLoc := strings.ToLower(location)
