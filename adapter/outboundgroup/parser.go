@@ -49,7 +49,7 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 	decoder := structure.NewDecoder(structure.Option{TagName: "group", WeaklyTypedInput: true})
 
 	groupOption := GroupCommonOption{
-		Lazy: false,
+		Lazy: true,
 	}
 	if err := decoder.Decode(config, &groupOption); err != nil {
 		return nil, errFormat

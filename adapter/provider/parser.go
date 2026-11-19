@@ -49,7 +49,7 @@ func ParseProxyProvider(name string, mapping map[string]any, tunnel C.Tunnel) (P
 
 	schema := &proxyProviderSchema{
 		HealthCheck: healthCheckSchema{
-			Lazy: false,
+			Lazy: true,
 		},
 	}
 	if err := decoder.Decode(mapping, schema); err != nil {

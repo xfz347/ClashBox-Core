@@ -60,9 +60,9 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 			if err != nil {
 				return nil, err
 			}
-			log.Warnln("REALITY: removed X25519MLKEM768 from handshake")
+			log.Debugln("REALITY: removed X25519MLKEM768 from handshake")
 		} else {
-			log.Warnln("REALITY: keeping X25519MLKEM768 in handshake")
+			log.Debugln("REALITY: keeping X25519MLKEM768 in handshake")
 		}
 
 		hello := uConn.HandshakeState.Hello
@@ -120,7 +120,7 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 		//log.Debugln("REALITY hello.sessionId: %v", hello.SessionId)
 		//log.Debugln("REALITY uConn.AuthKey: %v", authKey)
 
-		log.Warnln("REALITY dial: serverName=%s shortId=%x publicKey=%x supportMLKEM=%v", serverName, realityConfig.ShortID, realityConfig.PublicKey, realityConfig.SupportX25519MLKEM768)
+		log.Debugln("REALITY dial: serverName=%s shortId=%x publicKey=%x supportMLKEM=%v", serverName, realityConfig.ShortID, realityConfig.PublicKey, realityConfig.SupportX25519MLKEM768)
 
 		err = uConn.HandshakeContext(ctx)
 		if err != nil {

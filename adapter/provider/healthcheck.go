@@ -41,12 +41,32 @@ type HealthCheck struct {
 	timeout        time.Duration
 }
 
+// ★ 熄屏节流: 宿主通过 RPC setHealthCheckThrottle 设置(熄屏 10 分钟后 true / 亮屏 false)。
+// true 时周期测速降频至 1/(1+healthCheckThrottleSkipN) (60s→300s), 已有连接转发不受影响。
+var healthCheckThrottled atomic.Bool
+
+const healthCheckThrottleSkipN = 4
+
+// SetHealthCheckThrottle 由宿主在熄屏/亮屏时调用: true=熄屏节流(周期测速降频), false=恢复
+func SetHealthCheckThrottle(on bool) {
+	healthCheckThrottled.Store(on)
+}
+
 func (hc *HealthCheck) process() {
 	ticker := time.NewTicker(hc.interval)
 	go hc.check()
+	skipTicks := 0
 	for {
 		select {
 		case <-ticker.C:
+			if healthCheckThrottled.Load() {
+				skipTicks++
+				if skipTicks <= healthCheckThrottleSkipN {
+					log.Debugln("Skip health check tick due to screen-off throttle (%d/%d)", skipTicks, healthCheckThrottleSkipN)
+					continue
+				}
+			}
+			skipTicks = 0
 			lastTouch := hc.lastTouch.Load()
 			since := time.Since(lastTouch)
 			if !hc.lazy || since < hc.interval {

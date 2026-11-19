@@ -412,7 +412,7 @@ func parseAddr(ctx context.Context, network, address string, preferResolver reso
 		return nil, "-1", fmt.Errorf("dns resolve failed: %w", err)
 	}
 	if len(ips) > 0 {
-		log.Warnln("[Dialer] parseAddr resolved: host=%s → %s (resolver=%T)", host, ips[0], preferResolver)
+		log.Debugln("[Dialer] parseAddr resolved: host=%s → %s (resolver=%T)", host, ips[0], preferResolver)
 	}
 	for i, ip := range ips {
 		if ip.Is4In6() {
