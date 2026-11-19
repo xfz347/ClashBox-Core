@@ -39,6 +39,7 @@ type GroupBase struct {
 	getProxiesMutex  sync.Mutex
 	providerVersions []uint32
 	providerProxies  []C.Proxy
+	excludeVersion   uint64
 }
 
 type GroupBaseOption struct {
@@ -133,7 +134,7 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	defer gb.getProxiesMutex.Unlock()
 
 	// return the cached proxies if version not changed
-	if slices.Equal(providerVersions, gb.providerVersions) {
+	if slices.Equal(providerVersions, gb.providerVersions) && gb.excludeVersion == ProxyExcludeVersion() {
 		return gb.providerProxies
 	}
 
@@ -223,6 +224,18 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 		proxies = newProxies
 	}
 
+	// 节点排除过滤(UI"排除节点"功能, 全局语义): 任意组排除的节点名, 所有自动组均不再纳入候选
+	if ProxyExcludeCount() > 0 {
+		groupName := gb.Name()
+		var kept []C.Proxy
+		for _, p := range proxies {
+			if !IsProxyExcluded(groupName, p.Name()) && !IsNodeExcluded(p.Name()) {
+				kept = append(kept, p)
+			}
+		}
+		proxies = kept
+	}
+
 	if len(proxies) == 0 {
 		return []C.Proxy{gb.EmptyFallback()}
 	}
@@ -230,6 +243,7 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	// only cache when proxies not empty
 	gb.providerVersions = providerVersions
 	gb.providerProxies = proxies
+	gb.excludeVersion = ProxyExcludeVersion()
 
 	return proxies
 }
