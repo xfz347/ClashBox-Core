@@ -12,6 +12,7 @@ type Record struct {
 	Method     string `json:"method"`
 	Host       string `json:"host"`
 	Path       string `json:"path"`
+	Scheme     string `json:"scheme,omitempty"`
 	Proto      string `json:"proto"`
 	Status     int    `json:"status"`
 	DurationMs int64  `json:"durationMs"`

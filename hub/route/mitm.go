@@ -24,6 +24,7 @@ func mitmRouter() http.Handler {
 	r := chi.NewRouter()
 	r.Get("/requests", getMitmRequests)
 	r.Get("/requests/detail", getMitmRequestDetail)
+	r.Post("/replay", replayMitmRequest)
 	r.Delete("/requests", clearMitmRequests)
 	r.Get("/ca", getMitmCA)
 	r.Post("/ca/regenerate", regenerateMitmCA)
@@ -63,6 +64,32 @@ func getMitmRequestDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	render.JSON(w, r, record)
+}
+
+// replayPayload 重放入参: 按 (time,host,path) 定位记录; scheme 可选(默认取记录 scheme, 老记录回退 https)。
+type replayPayload struct {
+	Time   int64  `json:"time"`
+	Host   string `json:"host"`
+	Path   string `json:"path"`
+	Scheme string `json:"scheme,omitempty"`
+}
+
+// replayMitmRequest 重放一条已记录的 MITM 请求, 返回上游原始响应快照(不经过模块脚本/重写)。
+func replayMitmRequest(w http.ResponseWriter, r *http.Request) {
+	mitm.TouchRecordCapture()
+	handler := tunnel.CurrentMITM()
+	if handler == nil {
+		render.Status(r, http.StatusServiceUnavailable)
+		render.JSON(w, r, map[string]string{"error": "mitm not enabled"})
+		return
+	}
+	var payload replayPayload
+	if err := render.DecodeJSON(r.Body, &payload); err != nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, map[string]string{"error": err.Error()})
+		return
+	}
+	render.JSON(w, r, handler.Replay(payload.Time, payload.Host, payload.Path, payload.Scheme))
 }
 
 func clearMitmRequests(w http.ResponseWriter, r *http.Request) {
