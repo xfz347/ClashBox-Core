@@ -526,6 +526,7 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request, base *C.Meta
 	if base != nil && base.DstPort == 80 {
 		scheme = "http"
 	}
+	record.Scheme = scheme
 	outReq.URL.Scheme = scheme
 	if outReq.URL.Host == "" {
 		outReq.URL.Host = r.Host

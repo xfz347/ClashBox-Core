@@ -12,6 +12,7 @@ type Record struct {
 	Method     string `json:"method"`
 	Host       string `json:"host"`
 	Path       string `json:"path"`
+	Scheme     string `json:"scheme,omitempty"`
 	Proto      string `json:"proto"`
 	Status     int    `json:"status"`
 	DurationMs int64  `json:"durationMs"`
@@ -22,7 +23,7 @@ type Record struct {
 	ReqBody    string            `json:"reqBody,omitempty"`
 	RespHeaders map[string]string `json:"respHeaders,omitempty"`
 	RespPreview string            `json:"respPreview,omitempty"`
-	Error      string `json:"error"`
+	Error      string            `json:"error"`
 }
 
 // 元数据保留条数(列表展示用)。
