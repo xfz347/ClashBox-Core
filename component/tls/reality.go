@@ -127,7 +127,12 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 			return nil, err
 		}
 
-		log.Warnln("REALITY Authentication: verified=%v, AEAD: %T, serverName=%s", verifier.verified, aeadCipher, serverName)
+		// 成功路径降噪(每条 REALITY 连接都会经过, Warnln 高流量时刷屏致 CPU/hilogd 满载); 失败保留 Warn 便于诊断
+		if verifier.verified {
+			log.Debugln("REALITY Authentication: verified=%v, AEAD: %T, serverName=%s", verifier.verified, aeadCipher, serverName)
+		} else {
+			log.Warnln("REALITY Authentication: verified=%v, AEAD: %T, serverName=%s", verifier.verified, aeadCipher, serverName)
+		}
 
 		if !verifier.verified {
 			go realityClientFallback(uConn, uConfig.ServerName, fingerprint)

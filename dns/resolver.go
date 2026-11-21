@@ -303,13 +303,13 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err er
 		for _, c := range matched {
 			policyAddrs = append(policyAddrs, c.Address())
 		}
-		log.Warnln("[DNS] ipExchange matchPolicy: domain=%s policy=%v", domain, policyAddrs)
+		log.Debugln("[DNS] ipExchange matchPolicy: domain=%s policy=%v", domain, policyAddrs)
 		res := <-r.asyncExchange(ctx, matched, m)
 		if res.Error != nil {
 			log.Warnln("[DNS] ipExchange policy failed: domain=%s err=%v", domain, res.Error)
 		} else {
 			ips := msgToIP(res.Msg)
-			log.Warnln("[DNS] ipExchange policy ok: domain=%s ips=%v", domain, ips)
+			log.Debugln("[DNS] ipExchange policy ok: domain=%s ips=%v", domain, ips)
 		}
 		return res.Msg, res.Error
 	}
