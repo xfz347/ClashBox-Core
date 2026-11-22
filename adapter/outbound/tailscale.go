@@ -346,6 +346,18 @@ func (t *Tailscale) watchBackendState() {
 		if *n.State != ipn.NoState && !backendInitialized {
 			t.setBackendInitialized(nil)
 			backendInitialized = true
+			// ★ 预热 Netstack: tsnet 的 Netstack/DERP 建连/disco 为惰性初始化, 首次 tailnet
+			//   拨号时才触发, 冷启动代价实测 10-15s, 会让首个请求(测速默认 10s 超时/浏览器首访)
+			//   超时失败、第二次才成功; 启动阶段异步完成初始化, 让首次请求走热路径(830ms 级)。
+			go func() {
+				warmCtx, cancel := context.WithTimeout(t.ctx, 30*time.Second)
+				defer cancel()
+				if _, err := t.server.Netstack(warmCtx); err != nil {
+					log.Warnln("[Tailscale](%s) Netstack 预热失败: %v", t.Name(), err)
+					return
+				}
+				log.Infoln("[Tailscale](%s) Netstack 预热完成", t.Name())
+			}()
 			if !exitNodeNeedsStatus {
 				return
 			}
