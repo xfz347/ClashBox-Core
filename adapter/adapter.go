@@ -303,8 +303,9 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			// ★ 诊断: unified-delay 第二次成功时输出两次请求耗时分解
 			log.Debugln("[URLTestDiag] %s second ok: firstTotal=%dms secondMs=%dms dialCount=%d resp2status=%d proto=%q", p.Name(), second.Sub(start0).Milliseconds(), time.Since(second).Milliseconds(), dialCount, secondResp.StatusCode, secondResp.Proto)
 		} else {
-			// ★ 诊断: unified-delay 第二次请求失败时无条件输出错误(原版仅 http:// 打日志, https 静默回退第一次计时)
-			log.Warnln("[URLTestDiag] %s second request to %s failed after %dms: %v", p.Name(), url, time.Since(second).Milliseconds(), ignoredErr)
+			// ★ 诊断: 降为 Debug(2026-11-27): 数百节点每轮测速都失败会以 Warn 刷屏,
+			//   持续字符串分配推高内核 RSS; 功能行为不变
+			log.Debugln("[URLTestDiag] %s second request to %s failed after %dms: %v", p.Name(), url, time.Since(second).Milliseconds(), ignoredErr)
 			if strings.HasPrefix(url, "http://") {
 				log.Errorln("%s failed to get the second response from %s: %v", p.Name(), url, ignoredErr)
 				log.Warnln("It is recommended to use HTTPS for provider.health-check.url and group.url to ensure better reliability. Due to some proxy providers hijacking test addresses and not being compatible with repeated HEAD requests, using HTTP may result in failed tests.")
