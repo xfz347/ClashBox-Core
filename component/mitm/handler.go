@@ -217,6 +217,18 @@ func userAgentPattern(pattern string) string {
 }
 
 // Handler intercepts TLS connections and relays decrypted HTTP traffic.
+// hostFailThreshold 连续握手失败达到该次数触发熔断 bypass
+const hostFailThreshold = 3
+
+// hostBypassTTL 熔断时长: 期间该 host 不再被 MITM 拦截(直通), 过期后半开试探一个连接
+const hostBypassTTL = 10 * time.Minute
+
+// hostBreaker 按 host 记录客户端 TLS 握手连续失败状态(证书钉扎 App 的熔断器)
+type hostBreaker struct {
+	fails     int
+	trippedAt time.Time
+}
+
 type Handler struct {
 	cfg       *Config
 	ca        *CA
@@ -231,6 +243,11 @@ type Handler struct {
 	httpRules []compiledHTTPRule
 	// 上游传输池(按请求 policy 分组), 跨连接复用以减少重复 TLS 握手(CPU/发热)
 	transports sync.Map
+	// ★ 客户端握手失败熔断(2026-11-27): 钉扎 App(实测抖音 report-api.droiyou.com)
+	//   拒绝伪证书 → 上报失败 → SDK 立即重试 → 每秒 20+ 次握手风暴烧 50%+ CPU 致发热。
+	//   连续失败达阈值的 host 临时 bypass 直通(不解密但连通), TTL 过期半开试探, 成功即清零。
+	breakers  map[string]*hostBreaker
+	breakerMu sync.Mutex
 }
 
 // New creates a MITM handler. dial must not route the connection back into
@@ -242,6 +259,7 @@ func New(cfg *Config, ca *CA, dial DialFunc) *Handler {
 		dial:      dial,
 		h2:        &http2.Server{},
 		maxActive: 128,
+		breakers:  make(map[string]*hostBreaker),
 	}
 	for _, rewrite := range cfg.Rewrites {
 		h.rewrites = append(h.rewrites, compiledRewrite{
@@ -317,7 +335,58 @@ func (h *Handler) Enabled() bool {
 
 // Match reports whether a connection to host should be intercepted.
 func (h *Handler) Match(host string) bool {
-	return h != nil && h.cfg != nil && h.cfg.Match(host)
+	if h == nil || h.cfg == nil || !h.cfg.Match(host) {
+		return false
+	}
+	return !h.isHostBypassed(host)
+}
+
+// isHostBypassed 判断 host 是否处于熔断 bypass 期; TTL 已过期则惰性清除(半开: 下次放行试探)。
+func (h *Handler) isHostBypassed(host string) bool {
+	h.breakerMu.Lock()
+	defer h.breakerMu.Unlock()
+	b, ok := h.breakers[host]
+	if !ok {
+		return false
+	}
+	if !b.trippedAt.IsZero() && time.Since(b.trippedAt) >= hostBypassTTL {
+		delete(h.breakers, host)
+		return false
+	}
+	return !b.trippedAt.IsZero()
+}
+
+// recordHostFail 记录一次客户端握手失败, 连续达阈值触发熔断(打一条 Warn 供排查, 之后静默)。
+func (h *Handler) recordHostFail(host string) {
+	h.breakerMu.Lock()
+	defer h.breakerMu.Unlock()
+	b, ok := h.breakers[host]
+	if !ok {
+		// 防无限增长: 只在新增时检查容量, 清理已过期条目
+		if len(h.breakers) >= 512 {
+			now := time.Now()
+			for k, v := range h.breakers {
+				if !v.trippedAt.IsZero() && now.Sub(v.trippedAt) >= hostBypassTTL {
+					delete(h.breakers, k)
+				}
+			}
+		}
+		b = &hostBreaker{}
+		h.breakers[host] = b
+	}
+	b.fails++
+	if b.fails >= hostFailThreshold && b.trippedAt.IsZero() {
+		b.trippedAt = time.Now()
+		log.Warnln("[MITM] host %s 连续 %d 次客户端握手失败(疑似证书钉扎), 熔断 bypass %s: 期间该域名直通不解密",
+			host, b.fails, hostBypassTTL)
+	}
+}
+
+// recordHostOK 握手成功即清零该 host 的失败计数(钉扎解除/网络恢复)。
+func (h *Handler) recordHostOK(host string) {
+	h.breakerMu.Lock()
+	defer h.breakerMu.Unlock()
+	delete(h.breakers, host)
 }
 
 // CA returns the root CA used by this handler.
@@ -353,10 +422,12 @@ func (h *Handler) Handle(conn net.Conn, metadata *C.Metadata) {
 		err := tlsConn.HandshakeContext(ctx)
 		cancel()
 		if err != nil {
+			h.recordHostFail(metadata.Host)
 			log.Debugln("[MITM] TLS handshake for %s failed: %v", metadata.Host, err)
 			_ = tlsConn.Close()
 			return
 		}
+		h.recordHostOK(metadata.Host)
 		_ = tlsConn.SetDeadline(time.Time{})
 	} else {
 		// HTTP 80: 明文转发, 不做 TLS 握手
