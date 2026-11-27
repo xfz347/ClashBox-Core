@@ -27,18 +27,19 @@ type extraOption struct {
 }
 
 type HealthCheck struct {
-	ctx            context.Context
-	ctxCancel      context.CancelFunc
-	url            string
-	extra          map[string]*extraOption
-	mu             sync.Mutex
-	proxies        []C.Proxy
-	interval       time.Duration
-	lazy           bool
-	expectedStatus utils.IntRanges[uint16]
-	lastTouch      atomic.TypedValue[time.Time]
-	singleDo       *singledo.Single[struct{}]
-	timeout        time.Duration
+	ctx             context.Context
+	ctxCancel       context.CancelFunc
+	url             string
+	extra           map[string]*extraOption
+	mu              sync.Mutex
+	proxies         []C.Proxy
+	interval        time.Duration
+	lazy            bool
+	expectedStatus  utils.IntRanges[uint16]
+	lastTouch       atomic.TypedValue[time.Time]
+	singleDo        *singledo.Single[struct{}]
+	timeout         time.Duration
+	periodicRunning atomic.Bool
 }
 
 // ★ 熄屏节流: 宿主通过 RPC setHealthCheckThrottle 设置(熄屏 10 分钟后 true / 亮屏 false)。
@@ -46,6 +47,17 @@ type HealthCheck struct {
 var healthCheckThrottled atomic.Bool
 
 const healthCheckThrottleSkipN = 4
+
+// 测速并发分档:
+// burst: 首轮/手动触发/订阅更新 — 快速产出 alive 节点(消除兜底组黑洞窗口)
+// ★ 2026-11-27 周期摊薄定案: 周期 tick 原与首轮同为 20 并发, 169 节点×unified-delay 双请求
+//   在 30s 内集中跑完, 每 60s 一次 CPU burst 40%+ 持续 20-30s(实测对齐 provider 测速时间戳),
+//   是"亮屏后台使用其它应用发热"主因(GC 384MB 修复后依然存在, 部署验证 CPU 基本不变)。
+//   改为周期 3 并发摊薄: 全轮 ≈34s 仍在 60s 周期内完成、数据同样新鲜, CPU 峰值 40%+→~6%。
+const (
+	healthCheckBurstLimit    = 20
+	healthCheckPeriodicLimit = 3
+)
 
 // SetHealthCheckThrottle 由宿主在熄屏/亮屏时调用: true=熄屏节流(周期测速降频), false=恢复
 func SetHealthCheckThrottle(on bool) {
@@ -70,7 +82,7 @@ func (hc *HealthCheck) process() {
 			lastTouch := hc.lastTouch.Load()
 			since := time.Since(lastTouch)
 			if !hc.lazy || since < hc.interval {
-				hc.check()
+				hc.checkPeriodic()
 			} else {
 				log.Debugln("Skip once health check because we are lazy")
 			}
@@ -140,17 +152,38 @@ func (hc *HealthCheck) touch() {
 	hc.lastTouch.Store(time.Now())
 }
 
+// check: 首轮/手动触发/订阅更新, 走 singleDo(1s 合并) 高并发快速产出 alive 节点
 func (hc *HealthCheck) check() {
+	hc.doCheck(healthCheckBurstLimit, true)
+}
+
+// checkPeriodic: 周期 tick 专用, 低并发摊薄(见 healthCheckPeriodicLimit 注释)。
+// 不走 singleDo: 避免手动全速轮被慢速周期轮卡住等待(singleDo 共享结果)。
+// periodicRunning 防重叠: 上一轮未完成时跳过新 tick(下个周期的数据比上一轮尾部更值得等)。
+func (hc *HealthCheck) checkPeriodic() {
+	if len(hc.proxies) == 0 {
+		return
+	}
+	if !hc.periodicRunning.CompareAndSwap(false, true) {
+		log.Debugln("Skip periodic health check: previous round still running")
+		return
+	}
+	go func() {
+		defer hc.periodicRunning.Store(false)
+		hc.doCheck(healthCheckPeriodicLimit, false)
+	}()
+}
+
+func (hc *HealthCheck) doCheck(limit int, single bool) {
 	if len(hc.proxies) == 0 {
 		return
 	}
 
-	_, _, _ = hc.singleDo.Do(func() (struct{}, error) {
+	run := func() (struct{}, error) {
 		id := utils.NewUUIDV4().String()
 		log.Debugln("Start New Health Checking {%s}", id)
 		b := new(errgroup.Group)
-		// ★ 10→20: 加速首轮检查完成(TUN up 主动触发后尽快产出 alive 节点, 消除兜底组黑洞窗口)
-		b.SetLimit(20)
+		b.SetLimit(limit)
 
 		// execute default health check
 		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
@@ -165,7 +198,13 @@ func (hc *HealthCheck) check() {
 		_ = b.Wait()
 		log.Debugln("Finish A Health Checking {%s}", id)
 		return struct{}{}, nil
-	})
+	}
+
+	if single {
+		_, _, _ = hc.singleDo.Do(run)
+	} else {
+		_, _ = run()
+	}
 }
 
 func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption) {
