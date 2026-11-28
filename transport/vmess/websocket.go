@@ -511,6 +511,22 @@ func StreamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig)
 
 func newWebsocketConn(conn net.Conn, state ws.State) *websocketConn {
 	controlHandler := wsutil.ControlFrameHandler(conn, state)
+	// RFC 6455 §5.5: 控制帧(close/ping/pong)载荷最多 125 字节且不可分片。
+	// SkipHeaderCheck=true 使 ws.CheckHeader 不再执行, 对端只需发送一个声明超长载荷的
+	// ping/pong/close 帧头(后跟少量字节), ControlFrameHandler 就会按声明长度用
+	// pbytes.GetLen 一次性分配任意大内存并等待数据到齐——内存耗尽漏洞(见
+	// MetaCubeX/mihomo#3528)。在把帧交给 ControlFrameHandler 前先校验帧头, 超限按
+	// 协议错误断开; Read 循环与 OnIntermediate 两条进入路径都经此包装, 覆盖
+	// close/ping/pong 在客户端/服务端两侧的全部组合。
+	safeControlHandler := func(h ws.Header, r io.Reader) error {
+		if h.Length > ws.MaxControlFramePayloadSize {
+			return ws.ErrProtocolControlPayloadOverflow
+		}
+		if !h.Fin {
+			return ws.ErrProtocolControlNotFinal
+		}
+		return controlHandler(h, r)
+	}
 	return &websocketConn{
 		Conn:  conn,
 		state: state,
@@ -519,9 +535,9 @@ func newWebsocketConn(conn net.Conn, state ws.State) *websocketConn {
 			State:           state,
 			SkipHeaderCheck: true,
 			CheckUTF8:       false,
-			OnIntermediate:  controlHandler,
+			OnIntermediate:  safeControlHandler,
 		},
-		controlHandler: controlHandler,
+		controlHandler: safeControlHandler,
 		rawWriter:      N.NewExtendedWriter(conn),
 	}
 }
