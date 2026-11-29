@@ -525,6 +525,10 @@ func handleUDPConn(packet C.PacketAdapter) {
 	key := packet.Key()
 	sender, loaded := natTable.GetOrCreate(key, func() C.PacketSender {
 		sender := newPacketSender()
+		if ps, ok := sender.(*packetSender); ok {
+			// per-session protocol-classified idle timeout (DNS/NTP/STUN 10s, QUIC/DTLS 30s, others 60s)
+			ps.timeout = udpSessionTimeout(classifyDatagram(packet.Data()), packet.Data(), metadata.DstPort)
+		}
 		configMux.RLock()
 		sniffEnabled := sniffingEnable
 		dispatcher := snifferDispatcher
