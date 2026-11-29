@@ -164,12 +164,19 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
 // URLTest get the delay for the specified URL
 // implements C.Proxy
 func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
-	// 测速准入闸门: 过载时排队, 超时降级(不更新存活状态)
+	// 测速准入闸门: 后台探测过载时排队, 被取消则降级(不更新存活状态)
 	gateEnd, ok := admitURLTest(ctx)
 	if !ok {
 		return 0, ErrURLTestDeferred
 	}
 	defer gateEnd()
+
+	// 后台测速: 拿到闸门后才施加限时(排队不占用超时预算)
+	if timeout, carried := urlTestTimeoutOf(ctx); carried {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 
 	var satisfied bool
 

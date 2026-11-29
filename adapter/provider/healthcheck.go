@@ -240,8 +240,8 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 
 		p := proxy
 		b.Go(func() error {
-			ctx, cancel := context.WithTimeout(adapter.WithBackgroundProbe(hc.ctx), hc.timeout)
-			defer cancel()
+			// 后台探测: 走全局闸门(排队不限时), 超时预算仅传值, 拿到闸门后才施加
+			ctx := adapter.WithURLTestTimeout(adapter.WithBackgroundProbe(hc.ctx), hc.timeout)
 			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
 			_, err := p.URLTest(ctx, url, expectedStatus)
 			if errors.Is(err, adapter.ErrURLTestDeferred) {
