@@ -17,6 +17,8 @@ type packetSender struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	ch     chan C.PacketAdapter
+	// per-session idle timeout, set at NAT session creation by classifyDatagram
+	timeout time.Duration
 
 	// destination NAT mapping
 	originToTarget map[string]netip.Addr
@@ -30,9 +32,10 @@ func newPacketSender() C.PacketSender {
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := make(chan C.PacketAdapter, senderCapacity)
 	return &packetSender{
-		ctx:    ctx,
-		cancel: cancel,
-		ch:     ch,
+		ctx:     ctx,
+		cancel:  cancel,
+		ch:      ch,
+		timeout: udpTimeout,
 
 		originToTarget: make(map[string]netip.Addr),
 		targetToOrigin: make(map[netip.Addr]netip.Addr),
@@ -98,7 +101,7 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 		s.AddMapping(originMetadata, metadata)
 		addr = metadata.UDPAddr()
 	}
-	_ = handleUDPToRemote(packet, pc, addr)
+	_ = handleUDPToRemote(packet, pc, addr, s.timeout)
 }
 
 func (s *packetSender) Process(pc C.PacketConn, proxy C.WriteBackProxy) {
@@ -151,7 +154,7 @@ func (s *packetSender) Close() {
 
 func (s *packetSender) DoSniff(metadata *C.Metadata) error { return nil }
 
-func handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, addr *net.UDPAddr) error {
+func handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, addr *net.UDPAddr, timeout time.Duration) error {
 	if addr == nil {
 		return errors.New("udp addr invalid")
 	}
@@ -160,12 +163,16 @@ func handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, addr *net.UDPAddr) e
 		return err
 	}
 	// reset timeout
-	_ = pc.SetReadDeadline(time.Now().Add(udpTimeout))
+	_ = pc.SetReadDeadline(time.Now().Add(timeout))
 
 	return nil
 }
 
 func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSender, key string, oAddrPort netip.AddrPort) {
+	timeout := udpTimeout
+	if ps, ok := sender.(*packetSender); ok && ps.timeout > 0 {
+		timeout = ps.timeout
+	}
 	defer func() {
 		sender.Close()
 		_ = pc.Close()
@@ -174,7 +181,7 @@ func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSen
 	}()
 
 	for {
-		_ = pc.SetReadDeadline(time.Now().Add(udpTimeout))
+		_ = pc.SetReadDeadline(time.Now().Add(timeout))
 		data, put, from, err := pc.WaitReadFrom()
 		if err != nil {
 			return
