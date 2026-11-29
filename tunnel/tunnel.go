@@ -735,6 +735,15 @@ func handleTCPConn(connCtx C.ConnContext) {
 		notifyDialFailure(metadata, rule, proxy, err)
 		return
 	}
+
+	// ★ REJECT 本地化拦截页: REJECT 出站的 HTTP(80) 流量回本地化 403 页(非 HTTP 不受影响)
+	if metadata.DstPort == 80 && isRejectConn(remoteConn) {
+		if answerRejectWithPage(conn, &peekMutex) {
+			logMetadata(metadata, rule, remoteConn)
+			return
+		}
+	}
+
 	logMetadata(metadata, rule, remoteConn)
 
 	// recover info to dialMetadata for smart
