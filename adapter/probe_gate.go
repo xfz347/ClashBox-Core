@@ -1,9 +1,11 @@
 package adapter
 
-// 测速准入闸门（移植自 ProjectClash probe_admission.go）
-// interactive(手动/前台测速) 上限 16；background(provider 健康检查) 上限 10 且为 interactive 让路。
-// 作用：多 provider 并发健康检查时削平测速风暴（CPU/内存/发热峰值），
-// 手动测速永远优先。测速风暴平息后(probeSettler) GC+FreeOSMemory 归还内存。
+// 后台测速准入闸门（移植自 ProjectClash probe_admission.go，按 ClashBox 实际场景裁剪）
+// 仅约束后台探测（provider 健康检查, WithBackgroundProbe 标记）: 全局并发上限 10,
+// 削平多 provider 并发健康检查风暴（CPU/内存/发热峰值）。
+// 前台/手动测速（无 background 标记）不限流，保持原有并发行为，不受风暴影响。
+// 排队等待不吃测速超时预算（WithURLTestTimeout 仅传值，拿到闸门后才施加限时）。
+// 测速风暴平息后(probeSettler) GC+FreeOSMemory 归还内存。
 
 import (
 	"container/list"
@@ -18,15 +20,14 @@ import (
 var ErrURLTestDeferred = errors.New("url test deferred: memory admission")
 
 const (
-	probeInteractiveCap = 16
-	probeBackgroundCap  = 10
-	probeSettleQuiet    = 3 * time.Second
-	probeSettleFloor    = 8
+	probeBackgroundCap = 10
+	probeSettleQuiet   = 3 * time.Second
+	probeSettleFloor   = 8
 )
 
 type backgroundProbeKey struct{}
 
-// WithBackgroundProbe 标记本次测速为后台探测（provider 健康检查等），受 background 闸门约束并让路前台。
+// WithBackgroundProbe 标记本次测速为后台探测（provider 健康检查等），受全局闸门约束。
 func WithBackgroundProbe(ctx context.Context) context.Context {
 	return context.WithValue(ctx, backgroundProbeKey{}, true)
 }
@@ -36,77 +37,68 @@ func IsBackgroundProbe(ctx context.Context) bool {
 	return v
 }
 
+type urlTestTimeoutKey struct{}
+
+// WithURLTestTimeout 携带后台测速的超时预算（仅传值不设 deadline）：
+// 排队等待不吃预算，拿到闸门后才由 URLTest 施加 context.WithTimeout。
+func WithURLTestTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	return context.WithValue(ctx, urlTestTimeoutKey{}, timeout)
+}
+
+func urlTestTimeoutOf(ctx context.Context) (time.Duration, bool) {
+	timeout, ok := ctx.Value(urlTestTimeoutKey{}).(time.Duration)
+	return timeout, ok
+}
+
 type probeWaiter struct {
 	ready   chan struct{}
 	granted bool
 }
 
 type probeSlots struct {
-	mu                  sync.Mutex
-	interactiveInFlight int
-	backgroundInFlight  int
-	interactiveQueue    list.List
-	backgroundQueue     list.List
+	mu       sync.Mutex
+	inFlight int
+	queue    list.List
 }
 
-func (s *probeSlots) interactiveRoom() bool {
-	return s.interactiveInFlight < probeInteractiveCap
-}
-
-func (s *probeSlots) backgroundRoom() bool {
-	return s.interactiveQueue.Len() == 0 &&
-		s.interactiveInFlight+s.backgroundInFlight < probeBackgroundCap
+func (s *probeSlots) room() bool {
+	return s.inFlight < probeBackgroundCap
 }
 
 func (s *probeSlots) dispatch() {
-	for s.interactiveQueue.Len() > 0 && s.interactiveRoom() {
-		waiter := s.interactiveQueue.Remove(s.interactiveQueue.Front()).(*probeWaiter)
+	for s.queue.Len() > 0 && s.room() {
+		waiter := s.queue.Remove(s.queue.Front()).(*probeWaiter)
 		waiter.granted = true
-		s.interactiveInFlight++
-		close(waiter.ready)
-	}
-	for s.backgroundQueue.Len() > 0 && s.backgroundRoom() {
-		waiter := s.backgroundQueue.Remove(s.backgroundQueue.Front()).(*probeWaiter)
-		waiter.granted = true
-		s.backgroundInFlight++
+		s.inFlight++
 		close(waiter.ready)
 	}
 }
 
-// admit 返回 end 释放函数；ok=false 表示排队期间 ctx 超时被降级。
-func (s *probeSlots) admit(ctx context.Context, background bool) (end func(), ok bool) {
+// admit 返回 end 释放函数；ok=false 表示排队期间 ctx 取消被降级。
+// ctx 应为无 deadline 的生命周期 ctx（排队不限时，由调用方保证）。
+func (s *probeSlots) admit(ctx context.Context) (end func(), ok bool) {
 	if ctx.Err() != nil {
 		return nil, false
 	}
 	s.mu.Lock()
-	queue := &s.interactiveQueue
-	room := queue.Len() == 0 && s.interactiveRoom()
-	if background {
-		queue = &s.backgroundQueue
-		room = queue.Len() == 0 && s.backgroundRoom()
-	}
-	if room {
-		if background {
-			s.backgroundInFlight++
-		} else {
-			s.interactiveInFlight++
-		}
+	if s.queue.Len() == 0 && s.room() {
+		s.inFlight++
 		s.mu.Unlock()
-		return s.releaser(background), true
+		return s.releaser(), true
 	}
 	waiter := &probeWaiter{ready: make(chan struct{})}
-	element := queue.PushBack(waiter)
+	element := s.queue.PushBack(waiter)
 	s.mu.Unlock()
 
 	select {
 	case <-waiter.ready:
-		return s.releaser(background), true
+		return s.releaser(), true
 	case <-ctx.Done():
 		s.mu.Lock()
 		if waiter.granted {
-			s.release(background)
+			s.release()
 		} else {
-			queue.Remove(element)
+			s.queue.Remove(element)
 			s.dispatch()
 		}
 		s.mu.Unlock()
@@ -114,23 +106,19 @@ func (s *probeSlots) admit(ctx context.Context, background bool) (end func(), ok
 	}
 }
 
-func (s *probeSlots) releaser(background bool) func() {
+func (s *probeSlots) releaser() func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			s.mu.Lock()
-			s.release(background)
+			s.release()
 			s.mu.Unlock()
 		})
 	}
 }
 
-func (s *probeSlots) release(background bool) {
-	if background {
-		s.backgroundInFlight--
-	} else {
-		s.interactiveInFlight--
-	}
+func (s *probeSlots) release() {
+	s.inFlight--
 	s.dispatch()
 }
 
@@ -186,10 +174,16 @@ var (
 )
 
 // admitURLTest: 所有节点测速的统一准入口。
+// 前台/手动测速(无 background 标记)不限流, 保持原有并发行为;
+// 后台探测走全局闸门(削平多 provider 并发风暴), 排队使用无 deadline 的生命周期 ctx。
 // ok=false 时调用方应返回 ErrURLTestDeferred，且不得更新节点存活状态/延迟历史。
 func admitURLTest(ctx context.Context) (end func(), ok bool) {
-	background := IsBackgroundProbe(ctx)
-	end, ok = probeGateSlots.admit(ctx, background)
+	if !IsBackgroundProbe(ctx) {
+		probeGateSettler.began()
+		var once sync.Once
+		return func() { once.Do(probeGateSettler.ended) }, true
+	}
+	end, ok = probeGateSlots.admit(ctx)
 	if !ok {
 		return nil, false
 	}
