@@ -25,6 +25,9 @@ type Tuic struct {
 	*Base
 	option *TuicOption
 	client *tuic.PoolClient
+	// sessionUse 空闲释放计数: dialing/conns 保护拨号与活跃连接期间不被释放,
+	// lastActive 供 lazyStack 扫描器判定空闲(10 分钟无活动即释放 QUIC 池)
+	sessionUse stackSessionUse
 
 	quicConfig *quic.Config
 	tlsConfig  *tls.Config
@@ -71,15 +74,19 @@ type TuicOption struct {
 
 // DialContext implements C.ProxyAdapter
 func (t *Tuic) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+	t.sessionUse.enter()
+	defer t.sessionUse.leaveDial()
 	conn, err := t.client.DialContext(ctx, metadata)
 	if err != nil {
 		return nil, err
 	}
-	return NewConn(conn, t), err
+	return NewConn(&refCountedConn{Conn: conn, closeHook: t.sessionUse.opened()}, t), err
 }
 
 // ListenPacketContext implements C.ProxyAdapter
 func (t *Tuic) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
+	t.sessionUse.enter()
+	defer t.sessionUse.leaveDial()
 	if err = t.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
@@ -107,7 +114,7 @@ func (t *Tuic) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_
 	if err != nil {
 		return nil, err
 	}
-	return NewPacketConn(pc, t), nil
+	return NewPacketConn(&refCountedPacketConn{PacketConn: pc, closeHook: t.sessionUse.opened()}, t), nil
 }
 
 func (t *Tuic) dial(ctx context.Context) (quicConn *quic.Conn, err error) {
@@ -296,11 +303,24 @@ func NewTuic(option TuicOption) (*Tuic, error) {
 		t.client = tuic.NewPoolClientV5(clientOption, t.dial)
 	}
 
+	// 注册空闲释放: lazyStack 扫描器 10 分钟无活动时调用 ReleaseSessions 释放空闲 QUIC 客户端池
+	registerLazyStack(&lazyStackEntry{
+		name:     option.Name,
+		lastUsed: t.sessionUse.lastUsed,
+		release:  t.ReleaseSessions,
+	})
+
 	return t, nil
 }
 
-// ReleaseSessions 空闲释放: 关闭 10 分钟未访问且无打开流的 TUIC TCP 客户端。
+// ReleaseSessions 空闲释放: 拨号与活跃连接期间跳过; 关闭 10 分钟未访问且无打开流的 TUIC TCP 客户端。
 func (t *Tuic) ReleaseSessions() bool {
+	t.sessionUse.mu.Lock()
+	if t.sessionUse.dialing > 0 || t.sessionUse.conns > 0 {
+		t.sessionUse.mu.Unlock()
+		return false
+	}
+	t.sessionUse.mu.Unlock()
 	if t.client == nil {
 		return false
 	}

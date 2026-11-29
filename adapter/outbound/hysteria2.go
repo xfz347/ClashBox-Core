@@ -34,6 +34,9 @@ type Hysteria2 struct {
 
 	option *Hysteria2Option
 	client *hysteria2.Client
+	// sessionUse 空闲释放计数: dialing/conns 保护拨号与活跃连接期间不被释放,
+	// lastActive 供 lazyStack 扫描器判定空闲(10 分钟无活动即拆除 QUIC 连接)
+	sessionUse stackSessionUse
 }
 
 type Hysteria2Option struct {
@@ -90,14 +93,18 @@ type Hysteria2RealmOption struct {
 }
 
 func (h *Hysteria2) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+	h.sessionUse.enter()
+	defer h.sessionUse.leaveDial()
 	c, err := h.client.DialConn(ctx, M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
 	if err != nil {
 		return nil, err
 	}
-	return NewConn(c, h), nil
+	return NewConn(&refCountedConn{Conn: c, closeHook: h.sessionUse.opened()}, h), nil
 }
 
 func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
+	h.sessionUse.enter()
+	defer h.sessionUse.leaveDial()
 	if err = h.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
@@ -108,11 +115,28 @@ func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 	if pc == nil {
 		return nil, errors.New("packetConn is nil")
 	}
-	return NewPacketConn(N.NewThreadSafePacketConn(pc), h), nil
+	return NewPacketConn(&refCountedPacketConn{PacketConn: N.NewThreadSafePacketConn(pc), closeHook: h.sessionUse.opened()}, h), nil
+}
+
+// ReleaseSessions 空闲释放: 无在途拨号且无活跃连接时拆除底层 QUIC 连接,
+// 下次拨号由 client 自动重新握手建立。全程持 sessionUse.mu 关闭,
+// 与拨号路径的 enter() 串行化, 消除检查-关闭窗口内新拨号被误拆的竞态。
+func (h *Hysteria2) ReleaseSessions() bool {
+	h.sessionUse.mu.Lock()
+	defer h.sessionUse.mu.Unlock()
+	if h.sessionUse.dialing > 0 || h.sessionUse.conns > 0 {
+		return false
+	}
+	if h.client == nil {
+		return false
+	}
+	_ = h.client.CloseWithError(errors.New("idle release"))
+	return true
 }
 
 // Close implements C.ProxyAdapter
 func (h *Hysteria2) Close() error {
+	unregisterLazyStack(h.option.Name)
 	if h.client != nil {
 		return h.client.CloseWithError(errors.New("proxy removed"))
 	}
@@ -316,6 +340,13 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		return nil, err
 	}
 	outbound.client = client
+
+	// 注册空闲释放: lazyStack 扫描器 10 分钟无活动时调用 ReleaseSessions 拆除 QUIC 连接
+	registerLazyStack(&lazyStackEntry{
+		name:     option.Name,
+		lastUsed: outbound.sessionUse.lastUsed,
+		release:  outbound.ReleaseSessions,
+	})
 
 	return outbound, nil
 }
