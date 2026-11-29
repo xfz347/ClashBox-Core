@@ -3,7 +3,8 @@ package adapter
 // 后台测速准入闸门（移植自 ProjectClash probe_admission.go，按 ClashBox 实际场景裁剪）
 // 仅约束后台探测（provider 健康检查, WithBackgroundProbe 标记）: 全局并发上限 10,
 // 削平多 provider 并发健康检查风暴（CPU/内存/发热峰值）。
-// 前台/手动测速（无 background 标记）不限流，保持原有并发行为，不受风暴影响。
+// 前台/手动测速（无 background 标记）不限流且冻结后台放行: 手动测速独占网络,
+// 延迟准确、出结果快; 结束后自动唤醒排队中的后台测速。
 // 排队等待不吃测速超时预算（WithURLTestTimeout 仅传值，拿到闸门后才施加限时）。
 // 测速风暴平息后(probeSettler) GC+FreeOSMemory 归还内存。
 
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -50,6 +52,10 @@ func urlTestTimeoutOf(ctx context.Context) (time.Duration, bool) {
 	return timeout, ok
 }
 
+// interactiveInFlight: 前台/手动测速进行中的数量。
+// >0 时后台闸门停止放行(已在跑的后台测速自然结束), 前台测速独占网络, 保证手动测速延迟准确、出结果快。
+var interactiveInFlight int32
+
 type probeWaiter struct {
 	ready   chan struct{}
 	granted bool
@@ -62,7 +68,8 @@ type probeSlots struct {
 }
 
 func (s *probeSlots) room() bool {
-	return s.inFlight < probeBackgroundCap
+	return s.inFlight < probeBackgroundCap &&
+		atomic.LoadInt32(&interactiveInFlight) == 0
 }
 
 func (s *probeSlots) dispatch() {
@@ -174,14 +181,24 @@ var (
 )
 
 // admitURLTest: 所有节点测速的统一准入口。
-// 前台/手动测速(无 background 标记)不限流, 保持原有并发行为;
+// 前台/手动测速(无 background 标记)不限流, 保持原有并发行为, 并冻结后台闸门放行;
 // 后台探测走全局闸门(削平多 provider 并发风暴), 排队使用无 deadline 的生命周期 ctx。
 // ok=false 时调用方应返回 ErrURLTestDeferred，且不得更新节点存活状态/延迟历史。
 func admitURLTest(ctx context.Context) (end func(), ok bool) {
 	if !IsBackgroundProbe(ctx) {
+		atomic.AddInt32(&interactiveInFlight, 1)
 		probeGateSettler.began()
 		var once sync.Once
-		return func() { once.Do(probeGateSettler.ended) }, true
+		return func() {
+			once.Do(func() {
+				atomic.AddInt32(&interactiveInFlight, -1)
+				probeGateSettler.ended()
+				// 前台测速结束, 唤醒排队中的后台测速
+				probeGateSlots.mu.Lock()
+				probeGateSlots.dispatch()
+				probeGateSlots.mu.Unlock()
+			})
+		}, true
 	}
 	end, ok = probeGateSlots.admit(ctx)
 	if !ok {
