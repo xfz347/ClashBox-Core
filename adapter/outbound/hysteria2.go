@@ -229,6 +229,15 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
 	}
 
+	// ★ 低内存 QUIC 初始接收窗口(ProjectClash 同款): 用户未显式配置时初始窗口压到 1MB/12MB,
+	//   最大窗口仍由 sing-quic 默认填充 8MB/20MB 按需自适应增长, 稳态内存下降而吞吐基本无损
+	if option.InitialStreamReceiveWindow == 0 {
+		quicConfig.InitialStreamReceiveWindow = 1 << 20
+	}
+	if option.InitialConnectionReceiveWindow == 0 {
+		quicConfig.InitialConnectionReceiveWindow = 12 << 20
+	}
+
 	clientOptions := hysteria2.ClientOptions{
 		Context:            context.TODO(),
 		Logger:             log.SingLogger,
