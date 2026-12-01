@@ -92,6 +92,89 @@ func scriptShouldSkip(pattern string, scriptBytes int) bool {
 	return true
 }
 
+// 引擎级低内存自保(对齐 ProjectClash engineStopped 档):
+// MemAvailable 跌破 engineFloor 时, 新会话一律按普通隧道转发(relay untouched,
+// 不解密), 握手/脚本/rewrite 全停; 回升到 engineRelief 才恢复解密。
+// 阶梯关系: scriptFloor(96M) > engineRelief(96M) == engineFloor 之上先丢脚本,
+// engineFloor(64M) 之下连解密本身都停(每会话 leaf 证书/h2 状态机也是内存)。
+const (
+	engineMemoryFloorBytes  = 64 * 1024 * 1024
+	engineMemoryReliefBytes = 96 * 1024 * 1024
+	engineHoldSeconds       = 60
+	engineProbeEverySeconds = 5
+)
+
+var (
+	engineRelayUntil atomic.Int64
+	engineProbeAt    atomic.Int64
+	engineStopped    atomic.Bool
+	relayedTotal     atomic.Int64
+)
+
+// EngineShouldRelay 报告引擎是否应停机直通(新会话不解密)。
+// 5s 节流采样 + 滞回(floor 触发 / relief 恢复 / hold 内保持)。
+func EngineShouldRelay() bool {
+	now := time.Now().Unix()
+	if engineRelayUntil.Load() > now {
+		relayedTotal.Add(1)
+		return true
+	}
+	last := engineProbeAt.Load()
+	if now-last < engineProbeEverySeconds || !engineProbeAt.CompareAndSwap(last, now) {
+		return engineStopped.Load()
+	}
+	avail, ok := scriptMemoryAvailable()
+	if !ok {
+		return false
+	}
+	if avail <= engineMemoryFloorBytes {
+		engineStopped.Store(true)
+		engineRelayUntil.Store(now + engineHoldSeconds)
+		log.Warnln("[MITM] engine stopped (low memory %s): 新会话按普通隧道直通不解密", formatMiB(avail))
+		relayedTotal.Add(1)
+		return true
+	}
+	if avail < engineMemoryReliefBytes && engineStopped.Load() {
+		// 恢复区滞回: 未回升到 relief 前保持停机
+		engineRelayUntil.Store(now + engineHoldSeconds)
+		relayedTotal.Add(1)
+		return true
+	}
+	if engineStopped.CompareAndSwap(true, false) {
+		log.Infoln("[MITM] engine resumed (available %s): 恢复新会话解密", formatMiB(avail))
+	}
+	return false
+}
+
+// SetEngineRelaySeconds 外部联动(如 mempressure triggered 档)强制停机 sec 秒。
+func SetEngineRelaySeconds(sec int) {
+	if sec <= 0 {
+		return
+	}
+	until := time.Now().Unix() + int64(sec)
+	for {
+		cur := engineRelayUntil.Load()
+		if cur >= until {
+			return
+		}
+		if engineRelayUntil.CompareAndSwap(cur, until) {
+			engineStopped.Store(true)
+			return
+		}
+	}
+}
+
+// EngineRung 当前内存阶梯档位(D 端点上报用)。
+func EngineRung() string {
+	if engineRelayUntil.Load() > time.Now().Unix() {
+		return "engineStopped"
+	}
+	if lowMemoryUntil.Load() > time.Now().Unix() {
+		return "scriptsStopped"
+	}
+	return "normal"
+}
+
 func formatMiB(bytes uint64) string {
 	return strconv.FormatUint(bytes/(1024*1024), 10) + "MiB"
 }

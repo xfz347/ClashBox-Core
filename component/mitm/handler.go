@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -223,11 +223,32 @@ const hostFailThreshold = 3
 // hostBypassTTL 熔断时长: 期间该 host 不再被 MITM 拦截(直通), 过期后半开试探一个连接
 const hostBypassTTL = 10 * time.Minute
 
-// hostBreaker 按 host 记录客户端 TLS 握手连续失败状态(证书钉扎 App 的熔断器)
+// ★ 钉扎豁免(2026-12-01, 对齐 ProjectClash ModulePinningMonitor 语义):
+//   客户端"握手成功却 0 请求静默关闭"(如鸿蒙闲鱼 Flutter 拒解密 goofish 网关)与
+//   "握手阶段发 alert 明确拒绝证书"是握手失败熔断检测不到的拒绝方式;
+//   窗口内钉扎信号达阈值后运行期豁免该 host(本轮直通不解密, 重启/重载后才重试)。
+const pinWindow = 10 * time.Minute      // 钉扎信号累计窗口
+const pinThreshold = 3                  // 窗口内信号数达阈值 → 运行期豁免
+const silentCloseGap = time.Second      // 静默关闭信号最小间隔(连接池成串预连/回收去重)
+
+// hostBreaker 按 host 记录客户端拒绝解密状态(证书钉扎 App 的熔断器+钉扎豁免)
 type hostBreaker struct {
-	fails     int
-	trippedAt time.Time
+	fails        int
+	trippedAt    time.Time
+	pinEvents    []time.Time
+	exempted     bool
+	lastSilentAt time.Time
+	served       bool
 }
+
+// ★ breakers 提升为包级全局(2026-12-01): 每次 apply/配置变更 executor 会
+//   mitm.New() 重建 Handler 并 tunnel.UpdateMITM 替换——实例级状态会被丢弃,
+//   钉扎豁免(exempted)/已服务(served)随配置每次变更清零, 钉扎 App 期间反复半残。
+//   包级化后所有 Handler 实例共享, 替换不丢; 终态再经 pinstats.go 落盘跨重启。
+var (
+	breakers = make(map[string]*hostBreaker)
+	breakerMu sync.Mutex
+)
 
 type Handler struct {
 	cfg       *Config
@@ -243,11 +264,14 @@ type Handler struct {
 	httpRules []compiledHTTPRule
 	// 上游传输池(按请求 policy 分组), 跨连接复用以减少重复 TLS 握手(CPU/发热)
 	transports sync.Map
+	// C 项(规则门控): 规则量大时 AC 字面量预筛, 一次扫描跳过必然不匹配的规则
+	rewritesGate *urlGate
+	localsGate   *urlGate
+	jqGate       *urlGate
 	// ★ 客户端握手失败熔断(2026-11-27): 钉扎 App(实测抖音 report-api.droiyou.com)
 	//   拒绝伪证书 → 上报失败 → SDK 立即重试 → 每秒 20+ 次握手风暴烧 50%+ CPU 致发热。
 	//   连续失败达阈值的 host 临时 bypass 直通(不解密但连通), TTL 过期半开试探, 成功即清零。
-	breakers  map[string]*hostBreaker
-	breakerMu sync.Mutex
+	//   状态存包级 breakers(见上), Handler 替换不丢。
 }
 
 // New creates a MITM handler. dial must not route the connection back into
@@ -258,8 +282,7 @@ func New(cfg *Config, ca *CA, dial DialFunc) *Handler {
 		ca:        ca,
 		dial:      dial,
 		h2:        &http2.Server{},
-		maxActive: 128,
-		breakers:  make(map[string]*hostBreaker),
+		maxActive: 512,
 	}
 	for _, rewrite := range cfg.Rewrites {
 		h.rewrites = append(h.rewrites, compiledRewrite{
@@ -326,6 +349,22 @@ func New(cfg *Config, ca *CA, dial DialFunc) *Handler {
 			re:      re,
 		})
 	}
+	// C 项(规则门控): 规则量大(>=24)时构建 AC 预筛, 少量规则直通(收益为负)
+	rewritePatterns := make([]string, len(h.rewrites))
+	for i, r := range h.rewrites {
+		rewritePatterns[i] = r.pattern
+	}
+	h.rewritesGate = newURLGate(rewritePatterns)
+	localPatterns := make([]string, len(h.locals))
+	for i, l := range h.locals {
+		localPatterns[i] = l.pattern
+	}
+	h.localsGate = newURLGate(localPatterns)
+	jqPatterns := make([]string, len(h.jqRules))
+	for i, r := range h.jqRules {
+		jqPatterns[i] = r.pattern
+	}
+	h.jqGate = newURLGate(jqPatterns)
 	return h
 }
 
@@ -335,45 +374,61 @@ func (h *Handler) Enabled() bool {
 
 // Match reports whether a connection to host should be intercepted.
 func (h *Handler) Match(host string) bool {
+	// A 项(engineStopped): 引擎级低内存时新会话一律直通不解密(relay untouched)
+	if EngineShouldRelay() {
+		return false
+	}
 	if h == nil || h.cfg == nil || !h.cfg.Match(host) {
 		return false
 	}
-	return !h.isHostBypassed(host)
+	return !isHostBypassed(host)
 }
 
-// isHostBypassed 判断 host 是否处于熔断 bypass 期; TTL 已过期则惰性清除(半开: 下次放行试探)。
-func (h *Handler) isHostBypassed(host string) bool {
-	h.breakerMu.Lock()
-	defer h.breakerMu.Unlock()
-	b, ok := h.breakers[host]
+// isHostBypassed 判断 host 是否应跳过 MITM:
+//  1. 运行期豁免(钉扎): 客户端明确拒绝解密, 本轮不再拦截;
+//  2. 熔断 bypass 期: TTL 已过期则惰性清除(半开: 下次放行试探)。
+func isHostBypassed(host string) bool {
+	breakerMu.Lock()
+	defer breakerMu.Unlock()
+	b, ok := breakers[host]
 	if !ok {
 		return false
 	}
+	if b.exempted {
+		return true
+	}
 	if !b.trippedAt.IsZero() && time.Since(b.trippedAt) >= hostBypassTTL {
-		delete(h.breakers, host)
+		delete(breakers, host)
 		return false
 	}
 	return !b.trippedAt.IsZero()
 }
 
-// recordHostFail 记录一次客户端握手失败, 连续达阈值触发熔断(打一条 Warn 供排查, 之后静默)。
-func (h *Handler) recordHostFail(host string) {
-	h.breakerMu.Lock()
-	defer h.breakerMu.Unlock()
-	b, ok := h.breakers[host]
-	if !ok {
-		// 防无限增长: 只在新增时检查容量, 清理已过期条目
-		if len(h.breakers) >= 512 {
-			now := time.Now()
-			for k, v := range h.breakers {
-				if !v.trippedAt.IsZero() && now.Sub(v.trippedAt) >= hostBypassTTL {
-					delete(h.breakers, k)
-				}
+// breakerLocked 取或建 host 条目; 超容量时先清理过期条目(须持锁调用)。
+func breakerLocked(host string) *hostBreaker {
+	b, ok := breakers[host]
+	if ok {
+		return b
+	}
+	if len(breakers) >= 512 {
+		now := time.Now()
+		for k, v := range breakers {
+			if !v.exempted && !v.trippedAt.IsZero() && now.Sub(v.trippedAt) >= hostBypassTTL {
+				delete(breakers, k)
 			}
 		}
-		b = &hostBreaker{}
-		h.breakers[host] = b
 	}
+	b = &hostBreaker{}
+	breakers[host] = b
+	return b
+}
+
+// recordHostFail 记录一次客户端握手失败(网络类: 超时/EOF/重置),
+// 连续达阈值触发熔断(打一条 Warn 供排查, 之后静默)。
+func recordHostFail(host string) {
+	breakerMu.Lock()
+	defer breakerMu.Unlock()
+	b := breakerLocked(host)
 	b.fails++
 	if b.fails >= hostFailThreshold && b.trippedAt.IsZero() {
 		b.trippedAt = time.Now()
@@ -382,11 +437,100 @@ func (h *Handler) recordHostFail(host string) {
 	}
 }
 
-// recordHostOK 握手成功即清零该 host 的失败计数(钉扎解除/网络恢复)。
-func (h *Handler) recordHostOK(host string) {
-	h.breakerMu.Lock()
-	defer h.breakerMu.Unlock()
-	delete(h.breakers, host)
+// recordHostPinSignal 记录一次客户端"明确拒绝解密"信号(握手 alert 拒绝证书 /
+// 握手成功后 0 请求静默关闭)。窗口内达阈值 → 运行期豁免(本轮直通不解密,
+// 与 ProjectClash "relayed untouched for the rest of this run" 同语义)。
+func recordHostPinSignal(host string, reason string) {
+	breakerMu.Lock()
+	b := breakerLocked(host)
+	if b.exempted || b.served {
+		breakerMu.Unlock()
+		return
+	}
+	now := time.Now()
+	kept := b.pinEvents[:0]
+	for _, t := range b.pinEvents {
+		if now.Sub(t) < pinWindow {
+			kept = append(kept, t)
+		}
+	}
+	b.pinEvents = append(kept, now)
+	if len(b.pinEvents) >= pinThreshold {
+		b.exempted = true
+		breakerMu.Unlock()
+		pinSignalsTotal.Add(1)
+		log.Warnln("[MITM] host %s 窗口内 %d 次拒绝解密(%s), 疑似证书钉扎/ECH, 运行期豁免: 本轮该域名直通不解密",
+			host, len(b.pinEvents), reason)
+		go SavePinState()
+		return
+	}
+	breakerMu.Unlock()
+}
+
+// recordHostSilentClose 记录握手成功后客户端未发出任何请求即关闭:
+// 客户端在完成 TLS 握手(服务端视角成功, 无失败日志)后校验证书失败/ECH 校验失败,
+// 直接关连接不发请求——这是熔断器唯一检测不到的拒绝方式(闲鱼 goofish 实测模式)。
+// 1 秒内的重复关闭视为同一事件(连接池成串预连/回收防误伤)。
+func recordHostSilentClose(host string) {
+	breakerMu.Lock()
+	b := breakerLocked(host)
+	if b.exempted || b.served {
+		breakerMu.Unlock()
+		return
+	}
+	now := time.Now()
+	if now.Sub(b.lastSilentAt) < silentCloseGap {
+		breakerMu.Unlock()
+		return
+	}
+	b.lastSilentAt = now
+	kept := b.pinEvents[:0]
+	for _, t := range b.pinEvents {
+		if now.Sub(t) < pinWindow {
+			kept = append(kept, t)
+		}
+	}
+	b.pinEvents = append(kept, now)
+	if len(b.pinEvents) >= pinThreshold {
+		b.exempted = true
+		breakerMu.Unlock()
+		silentTotal.Add(1)
+		log.Warnln("[MITM] host %s 窗口内 %d 次握手后无请求即关闭(疑似客户端证书校验拒绝/ECH), 运行期豁免: 本轮该域名直通不解密",
+			host, len(b.pinEvents))
+		go SavePinState()
+		return
+	}
+	breakerMu.Unlock()
+}
+
+// recordHostServed 标记该 host 已有请求成功送达(客户端接受解密并发出请求);
+// 此后该 host 的静默关闭视为连接池正常回收, 不再计入钉扎信号(防误报)。
+func recordHostServed(host string) {
+	breakerMu.Lock()
+	b, ok := breakers[host]
+	if !ok {
+		breakerMu.Unlock()
+		return
+	}
+	first := !b.served
+	b.served = true
+	b.pinEvents = nil
+	breakerMu.Unlock()
+	if first {
+		servedTotal.Add(1)
+		go SavePinState()
+	}
+}
+
+// recordHostOK 握手成功: 只清零网络类失败计数(钉扎豁免状态保留——
+// 客户端可能握手"成功"后在证书校验阶段才拒绝, 不能因此重置钉扎累计)。
+func recordHostOK(host string) {
+	breakerMu.Lock()
+	defer breakerMu.Unlock()
+	if b, ok := breakers[host]; ok {
+		b.fails = 0
+		b.trippedAt = time.Time{}
+	}
 }
 
 // CA returns the root CA used by this handler.
@@ -400,8 +544,9 @@ func (h *Handler) Handle(conn net.Conn, metadata *C.Metadata) {
 	if !h.Enabled() || h.ca == nil {
 		return
 	}
-	if h.active.Add(1) > h.maxActive {
+	if cur := h.active.Add(1); cur > h.maxActive {
 		h.active.Add(-1)
+		log.Warnln("[MITM] active connections %d exceeds limit %d, closing connection to %s", cur, h.maxActive, metadata.Host)
 		return
 	}
 	defer h.active.Add(-1)
@@ -422,12 +567,19 @@ func (h *Handler) Handle(conn net.Conn, metadata *C.Metadata) {
 		err := tlsConn.HandshakeContext(ctx)
 		cancel()
 		if err != nil {
-			h.recordHostFail(metadata.Host)
+			// ★ 失败分档: 客户端发 TLS alert 明确拒绝(证书钉扎/独立证书池校验失败)
+			//   计为钉扎信号(运行期豁免候选); 网络类错误(超时/EOF/重置)才走熔断。
+			var alertErr tls.AlertError
+			if errors.As(err, &alertErr) {
+				recordHostPinSignal(metadata.Host, "握手alert拒绝: "+err.Error())
+			} else {
+				recordHostFail(metadata.Host)
+			}
 			log.Debugln("[MITM] TLS handshake for %s failed: %v", metadata.Host, err)
 			_ = tlsConn.Close()
 			return
 		}
-		h.recordHostOK(metadata.Host)
+		recordHostOK(metadata.Host)
 		_ = tlsConn.SetDeadline(time.Time{})
 	} else {
 		// HTTP 80: 明文转发, 不做 TLS 握手
@@ -435,22 +587,40 @@ func (h *Handler) Handle(conn net.Conn, metadata *C.Metadata) {
 	}
 	defer httpConn.Close()
 
+	var served atomic.Bool
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		served.Store(true)
 		h.serveHTTP(w, r, metadata, tlsConn)
 	})
 
 	if tlsConn != nil && tlsConn.ConnectionState().NegotiatedProtocol == "h2" {
 		h.h2.ServeConn(tlsConn, &http2.ServeConnOpts{Handler: handler})
+		// h2 连接结束: 全程 0 个流 = 客户端握手"成功"后拒绝发请求(证书校验失败/ECH),
+		// 这是闲鱼 goofish 模式; 计钉扎信号。
+		if !served.Load() {
+			recordHostSilentClose(metadata.Host)
+		}
 		return
 	}
 
+	listener := newSingleConnListener(httpConn)
 	server := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    1 << 20,
+		// 连接关闭(或 hijack)时唤醒单连接 listener, 使 Serve 只在连接处理完后退出
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateClosed || state == http.StateHijacked {
+				listener.notifyClosed()
+			}
+		},
 	}
-	_ = server.Serve(&singleConnListener{conn: httpConn})
+	_ = server.Serve(listener)
+	// h1 连接结束(TLS): 0 请求关闭与 h2 同理计钉扎信号(80 明文不适用, 无解密语义)。
+	if tlsConn != nil && !served.Load() {
+		recordHostSilentClose(metadata.Host)
+	}
 }
 
 func (h *Handler) transportFor(policy string) *http.Transport {
@@ -533,6 +703,9 @@ func (h *Handler) matchHTTPRule(req *http.Request) *compiledHTTPRule {
 }
 
 func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request, base *C.Metadata, tlsConn *tls.Conn) {
+	// 客户端用我们的证书发出了请求 = 接受解密; 该 host 的后续静默关闭视为
+	// 连接池正常回收, 不再计入钉扎信号(防误报)。
+	recordHostServed(base.Host)
 	start := time.Now()
 	host := requestHost(r.Host)
 	if host == "" && tlsConn != nil {
@@ -874,7 +1047,11 @@ func (h *Handler) applyResponseScripts(resp *http.Response) {
 }
 
 func (h *Handler) applyRequestRewrites(req *http.Request) *localResponse {
-	for _, local := range h.locals {
+	localScan := h.localsGate.newScan()
+	for i, local := range h.locals {
+		if !localScan.allows(req.URL.String(), i) {
+			continue
+		}
 		re := cachedRegex(local.pattern)
 		if re == nil || !re.MatchString(req.URL.String()) {
 			continue
@@ -886,7 +1063,12 @@ func (h *Handler) applyRequestRewrites(req *http.Request) *localResponse {
 		return &localResponse{status: status, body: []byte(local.data), headers: local.headers}
 	}
 	hasBody := false
-	for _, rewrite := range h.rewrites {
+	rewriteScan := h.rewritesGate.newScan()
+	for i, rewrite := range h.rewrites {
+		// "body" phase 的 pattern 匹配的是响应体数据(非 URL), 且此处置位 hasBody 无条件——免 gate
+		if rewrite.phase != "body" && !rewriteScan.allows(req.URL.String(), i) {
+			continue
+		}
 		switch rewrite.phase {
 		case "url":
 			full := req.URL.String()
@@ -994,10 +1176,16 @@ func (h *Handler) applyRequestJq(req *http.Request) {
 	}
 	requestURL := req.URL.String()
 	matched := false
-	for _, rule := range h.jqRules {
-		if rule.phase == "http-request-jq" && rewriteMatches(rule.pattern, requestURL) {
-			matched = true
-			break
+	jqScan := h.jqGate.newScan()
+	for i, rule := range h.jqRules {
+		if rule.phase == "http-request-jq" {
+			if !jqScan.allows(requestURL, i) {
+				continue
+			}
+			if rewriteMatches(rule.pattern, requestURL) {
+				matched = true
+				break
+			}
 		}
 	}
 	if !matched || req.Body == nil {
@@ -1015,13 +1203,21 @@ func (h *Handler) applyRequestJq(req *http.Request) {
 
 func (h *Handler) applyResponseRewrites(resp *http.Response) {
 	hasBody := false
-	for _, rewrite := range h.rewrites {
+	respURL := requestURLOf(resp)
+	respScan := h.rewritesGate.newScan()
+	for i, rewrite := range h.rewrites {
 		switch rewrite.phase {
 		case "header":
+			if !respScan.allows(respURL, i) {
+				continue
+			}
 			if rewrite.pattern == "" || rewriteMatches(rewrite.pattern, requestURLOf(resp)) {
 				applyHeaderAction(resp.Header, rewrite.target)
 			}
 		case "response-header":
+			if !respScan.allows(respURL, i) {
+				continue
+			}
 			if rewriteMatches(rewrite.pattern, requestURLOf(resp)) {
 				applyHeaderRule(resp.Header, rewrite)
 			}
@@ -1037,8 +1233,12 @@ func (h *Handler) applyResponseRewrites(resp *http.Response) {
 	}
 	hasJq := false
 	if requestURL != "" {
-		for _, rule := range h.jqRules {
+		jqScan := h.jqGate.newScan()
+		for i, rule := range h.jqRules {
 			if rule.phase == "http-response-jq" {
+				if !jqScan.allows(requestURL, i) {
+					continue
+				}
 				re := cachedRegex(rule.pattern)
 				if re != nil && re.MatchString(requestURL) {
 					hasJq = true
@@ -1065,9 +1265,9 @@ func (h *Handler) applyResponseRewrites(resp *http.Response) {
 	if hasJq {
 		data = h.applyJqRewrites(data, requestURL, "http-response-jq")
 	}
-	for _, rewrite := range h.rewrites {
+	for i, rewrite := range h.rewrites {
 		if rewrite.phase == "response-body" {
-			if requestURL != "" && rewriteMatches(rewrite.pattern, requestURL) && rewrite.search != "" {
+			if requestURL != "" && respScan.allows(requestURL, i) && rewriteMatches(rewrite.pattern, requestURL) && rewrite.search != "" {
 				if re := cachedRegex(rewrite.search); re != nil {
 					data = re.ReplaceAll(data, []byte(rewrite.target))
 				}
@@ -1098,8 +1298,12 @@ func (h *Handler) applyJqRewrites(data []byte, requestURL string, phase string) 
 		return data
 	}
 	current := input
-	for _, rule := range h.jqRules {
+	jqScan := h.jqGate.newScan()
+	for i, rule := range h.jqRules {
 		if rule.phase != phase {
+			continue
+		}
+		if !jqScan.allows(requestURL, i) {
 			continue
 		}
 		re := cachedRegex(rule.pattern)
@@ -1274,16 +1478,31 @@ func headerToMap(header http.Header) map[string]string {
 const recordBodyPreviewLimit = 4096
 
 type singleConnListener struct {
-	conn net.Conn
-	done bool
+	conn   net.Conn
+	done   bool
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newSingleConnListener(conn net.Conn) *singleConnListener {
+	return &singleConnListener{conn: conn, closed: make(chan struct{})}
 }
 
 func (l *singleConnListener) Accept() (net.Conn, error) {
 	if l.done {
-		return nil, fmt.Errorf("listener closed")
+		// http.Server.Serve 收到 Accept 错误后会立即返回, 而每连接的处理在独立
+		// goroutine 中异步进行。若此处直接返回错误, Serve 提前退出会让上层
+		// (tunnel.handleTCPConn) 的 defer 关闭底层连接, 打断仍在处理中的请求
+		// (表现为 HTTP/1.1 客户端收到 EOF 无响应)。故阻塞到该连接真正关闭。
+		<-l.closed
+		return nil, net.ErrClosed
 	}
 	l.done = true
 	return l.conn, nil
+}
+
+func (l *singleConnListener) notifyClosed() {
+	l.once.Do(func() { close(l.closed) })
 }
 
 func (l *singleConnListener) Close() error {

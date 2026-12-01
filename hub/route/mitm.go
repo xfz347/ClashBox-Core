@@ -28,7 +28,14 @@ func mitmRouter() http.Handler {
 	r.Delete("/requests", clearMitmRequests)
 	r.Get("/ca", getMitmCA)
 	r.Post("/ca/regenerate", regenerateMitmCA)
+	r.Get("/stats", getMitmStats)
 	return r
+}
+
+// getMitmStats D 项(引擎指标, 对齐 ProjectClash EngineMetrics):
+// 内存阶梯档位/引擎直通状态/钉扎豁免清单/脚本跳过与直通计数, 单次快照聚合。
+func getMitmStats(w http.ResponseWriter, r *http.Request) {
+	render.JSON(w, r, mitm.SnapshotStats())
 }
 
 // getMitmRequests 默认返回轻量摘要(最近 N 条, 不含 body/headers), 避免大记录集卡顿。
