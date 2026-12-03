@@ -20,21 +20,21 @@ type Rewrite struct {
 // Script is a module script (Surge script phase, pattern and source).
 type Script struct {
 	// Phase: http-request / http-response
-	Phase    string `json:"phase"`
-	Pattern  string `json:"pattern"`
-	Content  string `json:"content"`
-	Argument string `json:"argument"`
-	Engine   string `json:"engine"`
+	Phase       string `json:"phase"`
+	Pattern     string `json:"pattern"`
+	Content     string `json:"content"`
+	Argument    string `json:"argument"`
+	Engine      string `json:"engine"`
 	NodeAddress string `json:"nodeAddress"`
 }
 
 // CronScript is a scheduled (cron) script executed by the in-process scheduler.
 type CronScript struct {
-	Name     string `json:"name"`
-	Schedule string `json:"schedule"` // 5-field cron: min hour day month weekday
-	Content  string `json:"content"`
-	Argument string `json:"argument"`
-	Enabled  bool   `json:"enabled"`
+	Name        string `json:"name"`
+	Schedule    string `json:"schedule"` // 5-field cron: min hour day month weekday
+	Content     string `json:"content"`
+	Argument    string `json:"argument"`
+	Enabled     bool   `json:"enabled"`
 	NodeAddress string `json:"nodeAddress"`
 }
 
@@ -104,10 +104,39 @@ func matchDomain(host string, pattern string) bool {
 		suffix := pattern[1:] // keep leading dot
 		return strings.HasSuffix(host, suffix) || host == pattern[2:]
 	}
-	if strings.HasPrefix(pattern, "*") {
-		return strings.HasSuffix(host, pattern[1:])
+	// ★ 任意位置通配(如 interface*.music.163.com): Surge/Loon 模块常用中间 * 语义,
+	//   原实现只支持 *.domain / 全量 * , 导致 interface3.music.163.com 不匹配 →
+	//   MITM 不解密 → 模块脚本永不触发("网易云解锁失效"根因)。
+	if strings.Contains(pattern, "*") {
+		return wildcardMatch(host, pattern)
 	}
 	return host == pattern || strings.HasSuffix(host, "."+pattern)
+}
+
+// wildcardMatch 支持 * 出现在任意位置的 glob 匹配(双指针回溯, 无正则开销)。
+func wildcardMatch(s, p string) bool {
+	i, j := 0, 0
+	star, mark := -1, 0
+	for i < len(s) {
+		if j < len(p) && p[j] == s[i] {
+			i++
+			j++
+		} else if j < len(p) && p[j] == '*' {
+			star = j
+			mark = i
+			j++
+		} else if star != -1 {
+			j = star + 1
+			mark++
+			i = mark
+		} else {
+			return false
+		}
+	}
+	for j < len(p) && p[j] == '*' {
+		j++
+	}
+	return j == len(p)
 }
 
 // Match reports whether the host should be intercepted.
