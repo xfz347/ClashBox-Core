@@ -155,6 +155,12 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 	return elm
 }
 
+// ResetFastCache 立即失效自动选择缓存(fastSingle), 下一次 fast()/Now() 按最新
+// 测速数据重算。组级手动测速完成后由宿主调用, 让切换立即生效而不等 3s TTL。
+func (u *URLTest) ResetFastCache() {
+	u.fastSingle.Reset()
+}
+
 // SupportUDP implements C.ProxyAdapter
 func (u *URLTest) SupportUDP() bool {
 	if u.disableUDP {
