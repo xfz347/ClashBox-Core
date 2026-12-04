@@ -298,7 +298,11 @@ func UpdateListeners(newListeners map[string]C.InboundListener) {
 func UpdateSniffer(dispatcher *sniffer.Dispatcher) {
 	configMux.Lock()
 	snifferDispatcher = dispatcher
-	sniffingEnable = dispatcher.Enable()
+	if dispatcher != nil {
+		sniffingEnable = dispatcher.Enable()
+	} else {
+		sniffingEnable = false
+	}
 	configMux.Unlock()
 }
 
@@ -655,11 +659,23 @@ func handleTCPConn(connCtx C.ConnContext) {
 	configMux.RLock()
 	interceptor := mitmHandler
 	configMux.RUnlock()
+	// ★ IP直连/HTTPDNS 连接的 metadata.Host 为空(域名经 HTTPDNS 解析后按 IP 拨号),
+	//   但嗅探已把真实域名写入 SniffHost(见 sniffer.replaceDomain: overrideDest=false 时只写 SniffHost)。
+	//   原判定只 Match(metadata.Host) → IP直连连接永远匹配不到 → MITM 被绕过,
+	//   需等 App 回落到标准 DNS(metadata.Host 有值)才拦截, 表现为"重启后 2-3 分钟才有拦截记录"。
+	//   故 Host 为空时回退到 SniffHost 匹配, 命中后回填 Host 供 handler 构造请求 URL/出站。
+	matchHost := metadata.Host
+	if matchHost == "" {
+		matchHost = metadata.SniffHost
+	}
 	// ★ 支持任意端口的 HTTPS MITM(个税等政务 App 使用非标端口, 如 18443):
 	//   域名已由 interceptor.Match 过滤, 端口不再限制;
 	//   非 443 端口的 TLS 握手在 handler 内进行, 失败即关闭连接,
 	//   只影响用户显式配置进 MITM 列表的域名, 不影响普通流量
-	if interceptor != nil && interceptor.Enabled() && interceptor.Match(metadata.Host) {
+	if interceptor != nil && interceptor.Enabled() && interceptor.Match(matchHost) {
+		if metadata.Host == "" {
+			metadata.Host = matchHost
+		}
 		interceptor.Handle(conn, metadata)
 		return
 	}

@@ -59,6 +59,15 @@ func scriptMemoryAvailable() (uint64, bool) {
 	return 0, false
 }
 
+// MemAvailMB 诊断用: 返回当前系统 MemAvailable(MB), 读不到返回 -1。
+func MemAvailMB() int64 {
+	avail, ok := scriptMemoryAvailable()
+	if !ok {
+		return -1
+	}
+	return int64(avail / (1024 * 1024))
+}
+
 // scriptShouldSkip 按"可用内存 + 脚本体量 + 滞回"判断是否跳过脚本。
 func scriptShouldSkip(pattern string, scriptBytes int) bool {
 	now := time.Now().Unix()

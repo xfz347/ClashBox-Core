@@ -384,6 +384,18 @@ func (h *Handler) Match(host string) bool {
 	return !isHostBypassed(host)
 }
 
+// MatchDebug 诊断用: 拆解 Match 的三个子原因, 便于定位为何某 host 不被拦截。
+func (h *Handler) MatchDebug(host string) (engineRelay, enabled, domainMatch, bypassed bool) {
+	engineRelay = EngineShouldRelay()
+	if h == nil || h.cfg == nil {
+		return
+	}
+	enabled = h.cfg.Enable
+	domainMatch = h.cfg.Match(host)
+	bypassed = isHostBypassed(host)
+	return
+}
+
 // isHostBypassed 判断 host 是否应跳过 MITM:
 //  1. 运行期豁免(钉扎): 客户端明确拒绝解密, 本轮不再拦截;
 //  2. 熔断 bypass 期: TTL 已过期则惰性清除(半开: 下次放行试探)。
