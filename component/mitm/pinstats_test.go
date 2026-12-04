@@ -1,8 +1,15 @@
 package mitm
 
 import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -139,4 +146,84 @@ func TestEngineRelayLogic(t *testing.T) {
 	// 设备 MemAvailable > relief 时应返回 false; 极低内存设备上 true 也算正确行为
 	r := EngineShouldRelay()
 	t.Logf("post-expiry relay=%v (machine dependent)", r)
+}
+
+func TestIsRemoteTLSAlert(t *testing.T) {
+	resetPinStateForTest()
+	// TCP remote alert(crypto/tls conn.go readRecordOrCCS 形态):
+	// Err 实为未导出 alert 类型, Error()="tls: unknown certificate", 以 errors.New 等价模拟
+	tcpAlert := &net.OpError{Op: "remote error", Err: errors.New("tls: unknown certificate")}
+	if !isRemoteTLSAlert(tcpAlert) {
+		t.Fatal("TCP remote alert must be detected (xiaohongshu edith/www pattern)")
+	}
+	// QUIC 路径: tls.AlertError 直接包装(conn.go quic 分支), 原 errors.As 路径保持
+	quicErr := fmt.Errorf("%w%.0w", errors.New("handshake failed"), tls.AlertError(46))
+	if !isRemoteTLSAlert(quicErr) && !func() bool {
+		var a tls.AlertError
+		return errors.As(quicErr, &a)
+	}() {
+		t.Fatal("QUIC AlertError must still be detected via errors.As path")
+	}
+	// 网络类失败: 不应误判为 alert
+	netErrors := []error{
+		&net.OpError{Op: "read", Err: io.EOF},
+		&net.OpError{Op: "dial", Err: errors.New("connection refused")},
+		io.EOF,
+		context.DeadlineExceeded,
+	}
+	for _, e := range netErrors {
+		if isRemoteTLSAlert(e) {
+			t.Fatalf("network error must not be classified as alert: %v", e)
+		}
+	}
+}
+
+func TestAlertExemptionWritesPinningRecord(t *testing.T) {
+	resetPinStateForTest()
+	ClearRecords()
+	host := "alert-pin.example.com"
+	for i := 0; i < pinThreshold; i++ {
+		recordHostPinSignal(host, "握手alert拒绝: remote error: tls: unknown certificate")
+	}
+	breakerMu.Lock()
+	exempted := breakers[host].exempted
+	breakerMu.Unlock()
+	if !exempted {
+		t.Fatal("3 alert rejections should exempt host")
+	}
+	found := false
+	for _, r := range Records() {
+		if r.Kind == KindPinning && r.Host == host && strings.Contains(r.Error, "豁免") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("exemption must write kind=pinning record into intercept records")
+	}
+}
+
+func TestBreakerWritesPinningRecord(t *testing.T) {
+	resetPinStateForTest()
+	ClearRecords()
+	host := "netfail-breaker.example.com"
+	for i := 0; i < hostFailThreshold; i++ {
+		recordHostFail(host)
+	}
+	breakerMu.Lock()
+	tripped := !breakers[host].trippedAt.IsZero()
+	breakerMu.Unlock()
+	if !tripped {
+		t.Fatal("3 network failures should trip breaker")
+	}
+	found := false
+	for _, r := range Records() {
+		if r.Kind == KindPinning && r.Host == host && strings.Contains(r.Error, "熔断") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("breaker trip must write kind=pinning record into intercept records")
+	}
 }

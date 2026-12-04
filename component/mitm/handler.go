@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -435,18 +436,34 @@ func breakerLocked(host string) *hostBreaker {
 	return b
 }
 
+// isRemoteTLSAlert 识别 TCP TLS 握手阶段客户端发来的 alert 拒绝:
+// Go 标准库仅在 QUIC 路径把 remote alert 包装为 tls.AlertError
+// (crypto/tls/conn.go: "if c.quic != nil" 分支), TCP 路径返回的是
+// net.OpError{Op:"remote error", Err: alert(n)}(conn.go readRecordOrCCS),
+// alert 为未导出类型无法断言——以 Op=="remote error" 判定, 该 Op 值
+// 仅由 crypto/tls 构造, 语义唯一。实测: 小红书鸿蒙版 edith/www 域名
+// 发 unknown certificate alert(证书钉扎), 若不识别此形态会误入熔断档,
+// 每 10 分钟半开重试风暴。
+func isRemoteTLSAlert(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "remote error"
+}
+
 // recordHostFail 记录一次客户端握手失败(网络类: 超时/EOF/重置),
 // 连续达阈值触发熔断(打一条 Warn 供排查, 之后静默)。
 func recordHostFail(host string) {
 	breakerMu.Lock()
-	defer breakerMu.Unlock()
 	b := breakerLocked(host)
 	b.fails++
 	if b.fails >= hostFailThreshold && b.trippedAt.IsZero() {
 		b.trippedAt = time.Now()
+		breakerMu.Unlock()
 		log.Warnln("[MITM] host %s 连续 %d 次客户端握手失败(疑似证书钉扎), 熔断 bypass %s: 期间该域名直通不解密",
 			host, b.fails, hostBypassTTL)
+		addPinningRecord(host, fmt.Sprintf("连续 %d 次握手失败(疑似证书钉扎), 已熔断直通 %s, 期间模块脚本/重写对该域名不生效", b.fails, hostBypassTTL))
+		return
 	}
+	breakerMu.Unlock()
 }
 
 // recordHostPinSignal 记录一次客户端"明确拒绝解密"信号(握手 alert 拒绝证书 /
@@ -473,6 +490,7 @@ func recordHostPinSignal(host string, reason string) {
 		pinSignalsTotal.Add(1)
 		log.Warnln("[MITM] host %s 窗口内 %d 次拒绝解密(%s), 疑似证书钉扎/ECH, 运行期豁免: 本轮该域名直通不解密",
 			host, len(b.pinEvents), reason)
+		addPinningRecord(host, fmt.Sprintf("App 拒绝解密(%s), 疑似证书钉扎, 已豁免直通: 模块脚本/重写对该域名不生效", reason))
 		go SavePinState()
 		return
 	}
@@ -582,7 +600,7 @@ func (h *Handler) Handle(conn net.Conn, metadata *C.Metadata) {
 			// ★ 失败分档: 客户端发 TLS alert 明确拒绝(证书钉扎/独立证书池校验失败)
 			//   计为钉扎信号(运行期豁免候选); 网络类错误(超时/EOF/重置)才走熔断。
 			var alertErr tls.AlertError
-			if errors.As(err, &alertErr) {
+			if errors.As(err, &alertErr) || isRemoteTLSAlert(err) {
 				recordHostPinSignal(metadata.Host, "握手alert拒绝: "+err.Error())
 			} else {
 				recordHostFail(metadata.Host)

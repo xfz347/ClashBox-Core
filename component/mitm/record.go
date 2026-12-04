@@ -22,9 +22,15 @@ type Record struct {
 	ReqHeaders map[string]string `json:"reqHeaders,omitempty"`
 	ReqBody    string            `json:"reqBody,omitempty"`
 	RespHeaders map[string]string `json:"respHeaders,omitempty"`
-	RespPreview string            `json:"respPreview,omitempty"`
-	Error      string `json:"error"`
+	RespPreview string           `json:"respPreview,omitempty"`
+	Error      string            `json:"error"`
+	// Kind=KindPinning 时本条不是 HTTP 事务, 而是钉扎/熔断标识事件:
+	// 用户在拦截记录里即可看到"该域名被 App 拒绝解密, 模块功能受限", 无需抓日志排查。
+	Kind string `json:"kind,omitempty"`
 }
+
+// KindPinning 钉扎标识事件(豁免/熔断写入, 见 handler.go)。
+const KindPinning = "pinning"
 
 // 元数据保留条数(列表展示用)。
 const recordLimit = 400
@@ -63,6 +69,16 @@ func addRecord(record Record) {
 		recordStore.items[oldIdx].ReqHeaders = nil
 		recordStore.items[oldIdx].RespHeaders = nil
 	}
+}
+
+// addPinningRecord 写入一条钉扎标识事件(kind=pinning):
+// 豁免/熔断置位时各写一条(一次性状态变化, 天然不刷屏), 供拦截记录列表展示。
+func addPinningRecord(host string, detail string) {
+	addRecord(Record{
+		Host:  host,
+		Kind:  KindPinning,
+		Error: detail,
+	})
 }
 
 // Records returns a copy of the recent intercepted transactions (oldest -> newest).
