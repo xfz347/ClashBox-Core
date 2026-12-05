@@ -416,6 +416,10 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 			return nil, connectTime, err
 		}
 		if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+			// 实际 dial 失败快速标死: filterProxies 的 AliveForTestUrl 过滤立即
+			// 排除该节点, 本请求后续批次与后续请求换健康节点(批次重试已有,
+			// 无感切换); 组健康检查测活后自动恢复。
+			proxy.MarkFailed()
 			// metadata may be re-written by a later retry's selectProxies.
 			go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
 		}

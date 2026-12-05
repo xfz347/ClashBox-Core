@@ -169,6 +169,9 @@ type Proxy interface {
 	ProxyAdapter
 	Adapter() ProxyAdapter
 	AliveForTestUrl(url string) bool
+	// MarkFailed 实际 dial 失败快速标死: 各自动组选点按 AliveForTestUrl 过滤跳过
+	// 死点实现快速切换(用户手动固定 selected 不受影响); 健康检查测活后自动恢复。
+	MarkFailed()
 	DelayHistory() []DelayHistory
 	DelayHistoryForTestUrl(url string) []DelayHistory
 	ExtraDelayHistories() map[string]ProxyState

@@ -35,7 +35,19 @@ func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Con
 	if err == nil {
 		c.AppendToChains(f)
 	} else {
+		// 快速标死: 本组及上层组后续选点立即跳过该节点
+		proxy.MarkFailed()
 		f.onDialFailed(proxy.Type(), err, f.healthCheck)
+		// 无感重试: 死点已标记, 重找可用节点完成本次请求;
+		// 用户手动固定(selected)时不切换, 尊重用户指定
+		if f.selected == "" {
+			if next := f.findAliveProxy(true); next != nil && next.Name() != proxy.Name() {
+				if c2, err2 := next.DialContext(ctx, metadata); err2 == nil {
+					c2.AppendToChains(f)
+					return c2, nil
+				}
+			}
+		}
 	}
 
 	if N.NeedHandshake(c) {

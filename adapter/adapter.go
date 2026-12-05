@@ -70,6 +70,19 @@ func (p *Proxy) AliveForTestUrl(url string) bool {
 	return p.alive.Load()
 }
 
+// MarkFailed implements C.Proxy
+// 实际 dial 失败快速标死(只改 alive, 不写延迟历史, 避免低延迟假记录参与选点排序):
+// 各自动组选点(Smart filterProxies / URLTest fast / Fallback findAliveProxy)按
+// AliveForTestUrl 过滤跳过死点, 实现节点失活快速切换; 用户手动固定(selected/pin)
+// 不受影响。后续组健康检查/测速成功后自动恢复。
+func (p *Proxy) MarkFailed() {
+	p.alive.Store(false)
+	p.extra.Range(func(k string, v *internalProxyState) bool {
+		v.alive.Store(false)
+		return true
+	})
+}
+
 // DialContext implements C.ProxyAdapter
 func (p *Proxy) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
 	conn, err := p.ProxyAdapter.DialContext(ctx, metadata)

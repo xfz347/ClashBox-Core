@@ -60,8 +60,20 @@ func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Co
 	if err == nil {
 		c.AppendToChains(u)
 	} else {
+		// 快速标死: 本组及上层组后续选点立即跳过该节点
+		proxy.MarkFailed()
 		u.onDialFailed(proxy.Type(), err, u.healthCheck)
 		u.onDialFailedReset()
+		// 无感重试: 死点已标记, 重新选点换一个可用节点完成本次请求;
+		// 用户手动固定(selected)时不切换, 尊重用户指定
+		if u.selected == "" {
+			if next := u.fast(true); next != nil && next.Name() != proxy.Name() {
+				if c2, err2 := next.DialContext(ctx, metadata); err2 == nil {
+					c2.AppendToChains(u)
+					return c2, nil
+				}
+			}
+		}
 	}
 
 	if N.NeedHandshake(c) {
@@ -136,7 +148,9 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 			}
 
 			delay := proxy.LastDelayForTestUrl(u.testUrl)
-			if delay < minDelay {
+			// 当前 fast 是死点(快速标死)时任何活节点替换它, 避免死点滞留;
+			// 正常时按延迟择优
+			if delay < minDelay || !fast.AliveForTestUrl(u.testUrl) {
 				fast = proxy
 				minDelay = delay
 			}
