@@ -168,22 +168,27 @@ func start(cfg *Config) {
 	}
 
 	// handle addr
-	if len(cfg.Addr) > 0 {
-		lc := inbound.NewListenConfig()
-		lc.SetRouteMark(cfg.RoutingMark)
-		l, err := lc.Listen(context.Background(), "tcp", cfg.Addr)
-		if err != nil {
-			log.Errorln("External controller listen error: %s", err)
-			return
-		}
-		log.Infoln("RESTful API listening at: %s", l.Addr().String())
-
-		server := &http.Server{
-			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
-		}
-		httpServer = server
-		_ = server.Serve(l)
+	// ★ 回环兜底(ClashBox 定制): external-controller 为空(用户未开启「外部控制」)时
+	//   仍监听 127.0.0.1:9090, 保证 App 内部 RESTful API(/mitm/* 等)可用;
+	//   仅回环绑定, 不对局域网暴露, 对外监听(0.0.0.0)仍由「外部控制」开关控制
+	addr := cfg.Addr
+	if len(addr) == 0 {
+		addr = "127.0.0.1:9090"
 	}
+	lc := inbound.NewListenConfig()
+	lc.SetRouteMark(cfg.RoutingMark)
+	l, err := lc.Listen(context.Background(), "tcp", addr)
+	if err != nil {
+		log.Errorln("External controller listen error: %s", err)
+		return
+	}
+	log.Infoln("RESTful API listening at: %s", l.Addr().String())
+
+	server := &http.Server{
+		Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
+	}
+	httpServer = server
+	_ = server.Serve(l)
 }
 
 func startTLS(cfg *Config) {
