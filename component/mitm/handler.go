@@ -700,6 +700,8 @@ func (h *Handler) buildTransport() *http.Transport {
 		},
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
+			// 上游 ALPN 明确声明 http/1.1: 去掉"无 ALPN"这一明显指纹(贴近原生 http/1.1 客户端)。
+			NextProtos: []string{"http/1.1"},
 		},
 		ForceAttemptHTTP2:     true,
 		DisableCompression:    true,
@@ -1505,7 +1507,7 @@ func headerToMap(header http.Header) map[string]string {
 	return out
 }
 
-const recordBodyPreviewLimit = 4096
+const recordBodyPreviewLimit = 64 * 1024
 
 type singleConnListener struct {
 	conn   net.Conn

@@ -34,9 +34,9 @@ const KindPinning = "pinning"
 
 // 元数据保留条数(列表展示用)。
 const recordLimit = 400
-// 仅最近 N 条保留 body/headers 等大字段, 其余清空。
-// MITM 长时间开启时, 1000 条 × (8KB 请求体 + 8KB 响应预览 + headers) 会长期占用 20MB+。
-const recordHeavyLimit = 100
+// 采集窗口内 body/headers 仅写入窗口内请求, 窗口外这些字段本来为空,
+// 因此对全部条数保留大字段即可(受 64KB 预览上限约束, 最坏约 400×128KB≈50MB)。
+const recordHeavyLimit = recordLimit
 
 // Ring buffer: 避免每次请求都 copy 整个切片(O(n)), 高频 MITM 下可明显降低 CPU/发热。
 var recordStore = struct {

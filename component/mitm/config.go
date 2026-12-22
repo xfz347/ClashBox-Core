@@ -77,6 +77,10 @@ type Config struct {
 	ExcludeDomains []string
 	CaptureBody    bool
 	MaxBodySize    int
+	// UpstreamFingerprint 上游 TLS ClientHello 指纹(如 chrome)。空 = 不强伪, 仅补 ALPN=http/1.1。
+	UpstreamFingerprint string
+	// StrictPassthrough 严格透传原始请求头(保大小写/顺序/重复头)。默认 true。
+	StrictPassthrough bool
 	Rewrites       []Rewrite
 	Scripts        []Script
 	JqRules        []JqRule

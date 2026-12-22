@@ -409,6 +409,8 @@ type RawMITM struct {
 	ExcludeDomains []string               `yaml:"exclude-domains" json:"exclude-domains"`
 	CaptureBody    bool                   `yaml:"capture-body" json:"capture-body"`
 	MaxBodySize    int                    `yaml:"max-body-size" json:"max-body-size"`
+	UpstreamFingerprint string           `yaml:"upstream-fingerprint" json:"upstream-fingerprint"`
+	StrictPassthrough   *bool            `yaml:"strict-passthrough" json:"strict-passthrough"`
 	Rewrites       []RawMITMRewrite       `yaml:"rewrites" json:"rewrites"`
 	Scripts        []RawMITMScript        `yaml:"scripts" json:"scripts"`
 	Locals         []RawMITMLocalResponse `yaml:"locals" json:"locals"`
@@ -917,12 +919,18 @@ func parseMITM(raw *RawMITM) *mitm.Config {
 	if maxBodySize <= 0 {
 		maxBodySize = 1 << 20
 	}
+	strictPassthrough := true
+	if raw.StrictPassthrough != nil {
+		strictPassthrough = *raw.StrictPassthrough
+	}
 	cfg := &mitm.Config{
 		Enable:         raw.Enable,
 		Domains:        raw.Domains,
 		ExcludeDomains: raw.ExcludeDomains,
 		CaptureBody:    raw.CaptureBody,
 		MaxBodySize:    maxBodySize,
+		UpstreamFingerprint: raw.UpstreamFingerprint,
+		StrictPassthrough:   strictPassthrough,
 	}
 	for _, rewrite := range raw.Rewrites {
 		cfg.Rewrites = append(cfg.Rewrites, mitm.Rewrite{
